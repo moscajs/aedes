@@ -84,6 +84,7 @@ export interface AedesOptions {
   keepaliveLimit?: number;
   queueLimit?: number;
   maxInflightInbound?: number; // broker-side cap on inbound in-flight QoS 2 per client; 0 = unlimited (default: 1000)
+  maxSubscriptions?: number; // broker-side cap on topic filters per SUBSCRIBE and total per client; 0 = unlimited (default: 1000)
   maxClientsIdLength?: number;
   maxTopicLevels?: number; // default: 100, clamped to [1, 100]
   decodeProtocol?: DecodeProtocolHandler;

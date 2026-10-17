@@ -29,6 +29,12 @@ const defaultOptions = {
   // ceiling. Well above what a pipelining publisher reaches, because MQTT
   // 3.1.1 has no way to advertise the window to the client. 0 = unlimited.
   maxInflightInbound: 1000,
+  // Cap on the number of topic filters a single client may subscribe to, both
+  // per SUBSCRIBE packet and cumulatively across the connection. Bounds the
+  // per-client subscription map and the broker's qlobber routing trie from
+  // being grown without bound by an unauthenticated client (GHSA-7rcr-g932-x8pv).
+  // 0 = unlimited.
+  maxSubscriptions: 1000,
   maxClientsIdLength: 23,
   maxTopicLevels: 100,
   keepaliveLimit: 0
@@ -58,6 +64,11 @@ export class Aedes extends EventEmitter {
     this.maxInflightInbound = Number.isInteger(opts.maxInflightInbound) && opts.maxInflightInbound >= 0
       ? opts.maxInflightInbound
       : defaultOptions.maxInflightInbound
+    // clamp: a negative/NaN value must not silently disable the bound. Only an
+    // explicit 0 opts out.
+    this.maxSubscriptions = Number.isInteger(opts.maxSubscriptions) && opts.maxSubscriptions >= 0
+      ? opts.maxSubscriptions
+      : defaultOptions.maxSubscriptions
     this.connectTimeout = opts.connectTimeout
     this.keepaliveLimit = opts.keepaliveLimit
     this.maxClientsIdLength = opts.maxClientsIdLength
