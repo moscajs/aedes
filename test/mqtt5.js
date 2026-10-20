@@ -1863,6 +1863,27 @@ test('MQTT 5.0 session expiry discards the inbound QoS 2 dedup store', async (t)
 const gone = (broker, id, messageId) => broker.persistence.incomingGetPacket({ id }, { messageId })
   .then(() => { throw new Error('still stored') }, () => {})
 
+test('MQTT 5.0 expired session reports Session Present = 0 after inbound QoS 2 state', async (t) => {
+  t.plan(5)
+  const { port, broker } = await createServerAndConnect(t)
+  const a = rawClient(t, port)
+  a.send({ cmd: 'connect', protocolVersion: 5, clientId: 'exp-sp-q2', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 1 } })
+  t.assert.equal((await a.next()).sessionPresent, false, 'first connect has no session')
+  a.send({ cmd: 'publish', topic: 'q2/exp-sp', payload: 'x', qos: 2, messageId: 7 })
+  t.assert.equal((await a.next()).cmd, 'pubrec')
+
+  const expired = once(broker, 'sessionExpired')
+  a.raw.destroy()
+  await expired
+
+  const b = rawClient(t, port)
+  b.send({ cmd: 'connect', protocolVersion: 5, clientId: 'exp-sp-q2', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  const connack = await b.next()
+  t.assert.equal(connack.cmd, 'connack')
+  t.assert.equal(connack.sessionPresent, false, 'expired inbound QoS2 state must not keep the session alive')
+  t.assert.equal(await broker.persistence.incomingCount({ id: 'exp-sp-q2' }), 0, 'incoming store wiped on expiry')
+})
+
 test('MQTT 5.0 a takeover of a persistent session keeps the inbound QoS 2 dedup store', async (t) => {
   t.plan(2)
   const { port, broker } = await createServerAndConnect(t)
