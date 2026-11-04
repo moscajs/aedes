@@ -527,13 +527,9 @@ test('negate subscription with correct persistence', async (t) => {
   t.plan(6)
 
   // rh, rap, nl are undefined because mqtt.parser is set to MQTT 3.1.1 and will thus erase these props from s.inStream.write
+  // A negated ('hello') subscription must not be persisted: only the granted
+  // 'world' filter is kept (GHSA-MC7Q-4FQM-XCC7).
   const expected = [{
-    topic: 'hello',
-    qos: 0,
-    rh: undefined,
-    rap: undefined,
-    nl: undefined
-  }, {
     topic: 'world',
     qos: 0,
     rh: undefined,
