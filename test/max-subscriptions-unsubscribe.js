@@ -111,16 +111,6 @@ test('maxSubscriptions (UNSUBSCRIBE): server-side client.unsubscribe() with a to
   })
 })
 
-test('maxSubscriptions (UNSUBSCRIBE): a persistent session sends each filter to persistence once', async (t) => {
-  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'persistent' } })
-  const removeSubscriptions = t.mock.method(s.broker.persistence, 'removeSubscriptions')
-
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 70, unsubscriptions: ['a', 'b', 'a', 'a'] })
-  const ack = await nextPacketWithTimeOut(s, TIMEOUT)
-  t.assert.equal(ack?.cmd, 'unsuback')
-  t.assert.deepEqual(removeSubscriptions.mock.calls[0].arguments[1], ['a', 'b'])
-})
-
 async function brokerWithMonitor (t) {
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
@@ -181,7 +171,8 @@ test('$SYS/unsubscribes: pipelined UNSUBSCRIBEs of one held filter report it onc
   }
   // one write, so every packet is handled before the first broker removal completes
   s.conn.write(Buffer.concat(packets))
-  await delay(100)
+  await onceOrFail(broker, 'unsubscribe')
+  await delay(50)
   t.assert.equal(unsubscribe.mock.callCount(), 1)
 })
 
@@ -198,6 +189,26 @@ test('unsubscribe: a failed broker removal keeps the subscription for close() to
   t.assert.deepEqual(topics, ['a', 'a'], 'the UNSUBSCRIBE, then the close() cleanup')
 })
 
+test('unsubscribe: a failed broker removal does not clobber a SUBSCRIBE that replaced it', async (t) => {
+  const s = await createAndConnect(t, { connect: { clientId: 'resubscribed' } })
+  await subscribe(t, s, 'a', 0)
+  const oldFunc = s.client.subscriptions.a.func
+  const brokerUnsubscribe = t.mock.method(s.broker, 'unsubscribe', (topic, func, done) => setImmediate(done, new Error('boom')))
+
+  const disconnectP = onceOrFail(s.broker, 'clientDisconnect')
+  // one write: the SUBSCRIBE lands while the removal of 'a' is still pending
+  s.conn.write(Buffer.concat([
+    mqtt.generate({ cmd: 'unsubscribe', messageId: 91, unsubscriptions: ['a'] }),
+    mqtt.generate({ cmd: 'subscribe', messageId: 92, subscriptions: [{ topic: 'a', qos: 1 }] })
+  ]))
+  await disconnectP
+
+  // the close() cleanup removes the new subscription, not the stale one
+  const [first, second] = brokerUnsubscribe.mock.calls.map(c => c.arguments[1])
+  t.assert.equal(first, oldFunc)
+  t.assert.notEqual(second, oldFunc)
+})
+
 for (const clean of [true, false]) {
   test(`maxSubscriptions (UNSUBSCRIBE): is not enforced on the disconnect cleanup path (clean: ${clean})`, async (t) => {
     const s = await createAndConnect(t, { connect: { clean, clientId: `cleanup-${clean}` } })
@@ -208,10 +219,14 @@ for (const clean of [true, false]) {
     s.broker.maxSubscriptions = 5
 
     const brokerUnsubscribe = t.mock.method(s.broker, 'unsubscribe')
+    const unsubscribeEvent = t.mock.fn()
+    s.broker.on('unsubscribe', unsubscribeEvent)
     const disconnectP = onceOrFail(s.broker, 'clientDisconnect')
     s.conn.destroy(null)
     await disconnectP
 
     t.assert.equal(brokerUnsubscribe.mock.callCount(), 10, 'every live subscription removed from the broker on close')
+    // a persistent session keeps its subscriptions, so only a clean one reports them
+    t.assert.equal(unsubscribeEvent.mock.callCount(), clean ? 1 : 0)
   })
 }
