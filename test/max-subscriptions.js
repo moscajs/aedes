@@ -2,7 +2,8 @@ import { test } from 'node:test'
 import { once } from 'node:events'
 import { setImmediate as immediate } from 'node:timers/promises'
 import mqtt from 'mqtt-packet'
-import { createAndConnect, subscribeMultiple } from './helper.js'
+import { Aedes } from '../aedes.js'
+import { connect, createAndConnect, setup, subscribeMultiple } from './helper.js'
 
 function makeSubs (count, prefix = 'topic') {
   const subscriptions = []
@@ -73,10 +74,9 @@ test('maxSubscriptions: filters past the per-client cap are refused with 0x80', 
   t.assert.equal(client.subscriptions['other/2'], undefined)
 })
 
-// Regression: the running total was read from client.subscriptions, which is
-// only written after the async persistence step, so SUBSCRIBEs pipelined in one
-// chunk on a persistent session all passed the check (200 live with a cap of 10).
-// Three filters per packet, so one packet is split between granted and refused.
+// SUBSCRIBEs pipelined in one chunk on a persistent session (async persistence
+// write) share the cap, and refused filters are not persisted. Three filters per
+// packet, so one packet is split between granted and refused.
 test('maxSubscriptions: pipelined SUBSCRIBEs on a persistent session cannot pass the cap', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 10 },
@@ -265,4 +265,102 @@ test('maxSubscriptions: 0 disables the bound', async (t) => {
   const subs = makeSubs(1001)
   const packet = await subscribeMultiple(t, s, subs, subs.map(() => 0))
   t.assert.equal(packet.granted.length, 1001)
+})
+
+// A bad value falls back to the default instead of disabling the cap.
+test('maxSubscriptions: a bad value falls back to the default, it does not disable the cap', async (t) => {
+  for (const bad of [-1, NaN, 'lots', 1.5]) {
+    const broker = await Aedes.createBroker({ maxSubscriptions: bad })
+    t.assert.equal(broker.maxSubscriptions, 1000, `${String(bad)} -> default`)
+    await broker.close()
+  }
+})
+
+// authorizeSubscribe may rewrite sub.topic in place (docs/Aedes.md); the slot
+// must be released under the topic that was reserved.
+test('maxSubscriptions: a topic rewritten by authorizeSubscribe releases its slot', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: {
+      maxSubscriptions: 1,
+      authorizeSubscribe: (client, sub, cb) => {
+        sub.topic = 'tenant/' + sub.topic
+        cb(null, sub)
+      }
+    }
+  })
+  const client = s.broker.clients['my-client']
+
+  for (let i = 0; i < 3; i++) {
+    await subscribeMultiple(t, s, [{ topic: `t${i}`, qos: 0 }], [0])
+    s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: [`tenant/t${i}`] })
+    await s.outStream.next()
+  }
+  t.assert.equal(client._pendingSubscriptions.size, 0)
+})
+
+// A reservation is released when the persistence write fails.
+test('maxSubscriptions: a failed persistence write releases its slot', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: { maxSubscriptions: 5 },
+    connect: { clean: false }
+  })
+  const client = s.broker.clients['my-client']
+  s.broker.persistence.addSubscriptions = async () => { throw new Error('store down') }
+
+  const clientError = once(s.broker, 'clientError')
+  s.inStream.write({ cmd: 'subscribe', messageId: 24, subscriptions: makeSubs(2) })
+  const [, err] = await clientError
+  t.assert.equal(err.message, 'store down')
+  t.assert.equal(client._pendingSubscriptions.size, 0)
+})
+
+// A pipelined re-subscribe of a live topic takes no second slot while pending.
+test('maxSubscriptions: a pending re-subscribe of a live topic takes no extra slot', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: { maxSubscriptions: 2 },
+    connect: { clean: false }
+  })
+  await subscribeMultiple(t, s, [{ topic: 'live', qos: 0 }], [0])
+
+  s.conn.write(Buffer.concat(['live', 'new', 'over'].map((topic, i) =>
+    mqtt.generate({ cmd: 'subscribe', messageId: i + 1, subscriptions: [{ topic, qos: 0 }] }))))
+
+  const granted = {}
+  for (let i = 0; i < 3; i++) {
+    const { value: suback } = await s.outStream.next()
+    granted[suback.messageId] = suback.granted[0]
+  }
+  t.assert.deepEqual(granted, { 1: 0, 2: 0, 3: 128 })
+})
+
+// Duplicate filters in one packet are deduped before the per-packet check.
+test('maxSubscriptions: duplicate filters count once against the per-packet cap', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
+  const same = Array.from({ length: 6 }, () => ({ topic: 'same', qos: 0 }))
+
+  await subscribeMultiple(t, s, same, [0])
+})
+
+// Session restore is not capped, and restored filters count toward the cap.
+test('maxSubscriptions: restored subscriptions are kept and count toward the cap', async (t) => {
+  const broker = await Aedes.createBroker({ maxSubscriptions: 3 })
+  t.after(() => broker.close())
+  const opts = { connect: { clean: false, clientId: 'restore-me' } }
+
+  const first = setup(broker)
+  await connect(first, opts)
+  await subscribeMultiple(t, first, makeSubs(3), [0, 0, 0])
+  const gone = once(broker, 'clientDisconnect')
+  first.inStream.write({ cmd: 'disconnect' })
+  await gone
+
+  // a lowered cap must not drop subscriptions stored under the old one
+  broker.maxSubscriptions = 2
+  const second = setup(broker)
+  await connect(second, opts)
+  const client = broker.clients['restore-me']
+  t.assert.equal(Object.keys(client.subscriptions).length, 3, 'all stored filters restored')
+
+  await subscribeMultiple(t, second, [{ topic: 'topic/0', qos: 0 }], [0])
+  await subscribeMultiple(t, second, [{ topic: 'new', qos: 0 }], [128])
 })
