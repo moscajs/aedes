@@ -90,7 +90,8 @@ test('maxSubscriptions (UNSUBSCRIBE): oversized packets queued before CONNACK ar
   first.conn.destroy()
   await onceOrFail(broker, 'clientDisconnect')
 
-  const removeSubscriptions = t.mock.method(broker.persistence, 'removeSubscriptions')
+  const clientError = t.mock.fn()
+  broker.on('clientError', clientError)
   const s = setup(broker)
   const packets = [{ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clean: false, clientId: 'pipelined', keepalive: 0 }]
   for (let i = 0; i < 3; i++) {
@@ -101,7 +102,7 @@ test('maxSubscriptions (UNSUBSCRIBE): oversized packets queued before CONNACK ar
 
   await onceOrFail(broker, 'clientError')
   await delay(50)
-  t.assert.equal(removeSubscriptions.mock.callCount(), 0, 'no queued oversized packet reached persistence')
+  t.assert.equal(clientError.mock.callCount(), 3, 'every queued oversized packet is rejected')
 })
 
 test('maxSubscriptions (UNSUBSCRIBE): server-side client.unsubscribe() with a topic list is not capped', async (t) => {
@@ -109,6 +110,24 @@ test('maxSubscriptions (UNSUBSCRIBE): server-side client.unsubscribe() with a to
   await new Promise((resolve, reject) => {
     s.client.unsubscribe(ghostTopics(10), err => err ? reject(err) : resolve())
   })
+})
+
+test('unsubscribe: a persistent session sends persistence only the filters it holds, once each', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'persistent' } })
+  await subscribe(t, s, 'a', 1)
+  await subscribe(t, s, 'b', 1)
+  const removeSubscriptions = t.mock.method(s.broker.persistence, 'removeSubscriptions')
+
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 70, unsubscriptions: ['ghost/1', 'ghost/2'] })
+  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+  t.assert.equal(removeSubscriptions.mock.callCount(), 0, 'no persistence call when nothing matched')
+
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 71, unsubscriptions: ['a', 'ghost/1', 'b', 'a'] })
+  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+  t.assert.deepEqual(removeSubscriptions.mock.calls.map(c => c.arguments[1]), [['a', 'b']])
+
+  const restored = await s.broker.persistence.subscriptionsByClient({ id: 'persistent' })
+  t.assert.deepEqual(restored, [], 'held filters are gone from persistence')
 })
 
 async function brokerWithMonitor (t) {
