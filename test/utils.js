@@ -1,5 +1,5 @@
 import { test } from 'node:test'
-import { runFall, batch, once, runSeries, runParallel } from '../lib/utils.js'
+import { runFall, batch, once, runSeries, runParallel, topicMatches } from '../lib/utils.js'
 import { setTimeout } from 'timers/promises'
 
 test('runFall works ok', function (t) {
@@ -349,4 +349,22 @@ test('runParallel handles empty items array', function (t) {
   }
 
   runParallel({}, () => t.assert.fail('fn should not be called'), [], done)
+})
+
+test('topicMatches follows MQTT filter rules', function (t) {
+  const cases = [
+    ['a/b', 'a/b', true],
+    ['a/+', 'a/b', true],
+    ['a/+', 'a/b/c', false],
+    ['a/#', 'a', true],
+    ['a/#', 'a/b/c', true],
+    ['+/b', 'a/c', false],
+    ['a/b', 'a', false],
+    ['#', '$SYS/x', false],
+    ['+/x', '$SYS/x', false],
+    ['$SYS/#', '$SYS/x', true]
+  ]
+  for (const [filter, topic, expected] of cases) {
+    t.assert.equal(topicMatches(filter, topic), expected, `${filter} vs ${topic}`)
+  }
 })
