@@ -29,10 +29,8 @@ const defaultOptions = {
   // ceiling. Well above what a pipelining publisher reaches, because MQTT
   // 3.1.1 has no way to advertise the window to the client. 0 = unlimited.
   maxInflightInbound: 1000,
-  // Cap on the number of topic filters a single UNSUBSCRIBE packet may carry on
-  // the live path. Bounds the synchronous validation/spread loop and the $SYS
-  // fan-out, which a client could otherwise drive with a single huge packet
-  // (GHSA-c2x5-2w4r-hm72). 0 = unlimited.
+  // Cap on the number of topic filters in a single UNSUBSCRIBE (GHSA-c2x5-2w4r-hm72).
+  // Counts filters, not bytes. 0 = unlimited.
   maxUnsubscriptions: 1000,
   maxClientsIdLength: 23,
   maxTopicLevels: 100,
