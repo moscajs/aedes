@@ -47,7 +47,7 @@ test('maxSubscriptions: an over-limit SUBSCRIBE packet drops the connection', as
 test('maxSubscriptions: an over-limit SUBSCRIBE is rejected on a persistent session', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 5 },
-    connect: { clean: false, clientId: 'persist-count' }
+    connect: { clean: false }
   })
 
   await expectSubscribeDropped(
@@ -401,4 +401,43 @@ test('maxSubscriptions: a duplicate pipelined UNSUBSCRIBE frees one slot', async
   t.assert.equal(client._subscriptionCount, 1)
 
   await subscribeMultiple(t, s, makeSubs(2, 'more'), [0, 128])
+})
+
+// Replaying a held filter or changing its QoS keeps the live count, so neither
+// frees a slot.
+test('maxSubscriptions: replay and QoS change keep the live count', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 3 } })
+  const client = s.broker.clients['my-client']
+
+  await subscribeMultiple(t, s, makeSubs(2), [0, 0])
+  await subscribeMultiple(t, s, [{ topic: 'topic/0', qos: 0 }, { topic: 'topic/1', qos: 1 }], [0, 1])
+  t.assert.equal(client._subscriptionCount, 2)
+  t.assert.equal(client._subscriptionCount, Object.keys(client.subscriptions).length)
+
+  await subscribeMultiple(t, s, makeSubs(2, 'new'), [0, 128])
+})
+
+// An UNSUBSCRIBE whose removal is still in flight must not drop the entry a
+// pipelined SUBSCRIBE of the same topic put in its place: that entry is routed,
+// and untracked it would outlive the client in the broker's routing trie.
+test('maxSubscriptions: a SUBSCRIBE pipelined behind UNSUBSCRIBE stays tracked', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
+  const client = s.broker.clients['my-client']
+  await subscribeMultiple(t, s, [{ topic: 'a/b', qos: 0 }], [0])
+
+  s.conn.write(Buffer.concat([
+    mqtt.generate({ cmd: 'unsubscribe', messageId: 1, unsubscriptions: ['a/b'] }),
+    mqtt.generate({ cmd: 'subscribe', messageId: 2, subscriptions: [{ topic: 'a/b', qos: 1 }] })
+  ]))
+  await s.outStream.next()
+  await s.outStream.next()
+
+  t.assert.equal(client.subscriptions['a/b']?.qos, 1, 'the later SUBSCRIBE wins')
+  t.assert.equal(client._subscriptionCount, 1)
+  t.assert.equal(s.broker.mq._matcher.match('a/b').length, 1, 'one routed listener')
+
+  const closed = once(s.broker, 'clientDisconnect')
+  s.inStream.write({ cmd: 'disconnect' })
+  await closed
+  t.assert.equal(s.broker.mq._matcher.match('a/b').length, 0, 'nothing left in the trie')
 })
