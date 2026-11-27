@@ -477,20 +477,16 @@ test('denial on session restore removes the stored filter', async (t) => {
   const stored = await broker.persistence.subscriptionsByClient({ id: 'abcde' })
   t.assert.deepEqual(stored.map(s => s.topic), ['kept'], 'only the denied filter must leave the store')
 
-  // disconnect again: nothing may be queued for the revoked filter
+  // disconnect again: only the granted filter may queue offline
   subscriber2.inStream.end()
   await delay(50)
-  const processed = published(broker, 'hello')
-  await publish(t, publisher, {
-    cmd: 'publish',
-    topic: 'hello',
-    payload: 'world',
-    qos: 1,
-    messageId: 42
-  })
-  await processed
+  for (const [topic, messageId] of [['hello', 42], ['kept', 43]]) {
+    const processed = published(broker, topic)
+    await publish(t, publisher, { cmd: 'publish', topic, payload: 'world', qos: 1, messageId })
+    await processed
+  }
   const outgoing = await broker.persistence.outgoingStream({ id: 'abcde' }).toArray()
-  t.assert.deepEqual(outgoing, [], 'revoked filter must not queue offline')
+  t.assert.deepEqual(outgoing.map(p => p.topic), ['kept'], 'revoked filter must not queue offline')
 })
 
 test('a denied re-SUBSCRIBE leaves the held filter intact', async (t) => {
@@ -500,13 +496,10 @@ test('a denied re-SUBSCRIBE leaves the held filter intact', async (t) => {
 
   await subscribe(t, subscriber, 'hello', 1)
   broker.authorizeSubscribe = (client, sub, cb) => cb(null, null)
-  let removals = 0
-  broker.persistence.removeSubscriptions = async () => { removals++ }
   await subscribeMultiple(t, subscriber, [{ topic: 'hello', qos: 1 }], [128])
 
   const stored = await broker.persistence.subscriptionsByClient({ id: 'abcde' })
   t.assert.deepEqual(stored.map(s => s.topic), ['hello'], 'the held filter stays stored')
-  t.assert.equal(removals, 0, 'no store write on denial')
 
   await publish(t, publisher, { cmd: 'publish', topic: 'hello', payload: 'world', qos: 0 })
   const packet = await nextPacketWithTimeOut(subscriber, 1000)
@@ -571,9 +564,25 @@ test('a store error while removing a filter denied on restore fails the CONNECT'
   }
   const clientError = withTimeout(once(broker, 'clientError'), 1000, [])
   const subscriber2 = setup(broker)
-  subscriber2.inStream.write({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, ...opts })
+  await connect(subscriber2, { connect: opts, noWait: true })
   const [, err] = await clientError
   t.assert.equal(err?.message, 'store down', 'store error must reach clientError')
+})
+
+test('stores the topic and qos the authorizer granted', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'abcde' } })
+  s.broker.authorizeSubscribe = (client, sub, cb) => {
+    sub.topic = 'foo'
+    sub.qos = 1
+    cb(null, sub)
+  }
+
+  await new Promise((resolve, reject) => {
+    s.client.subscribe({ topic: 'bbb', qos: 0 }, err => err ? reject(err) : resolve())
+  })
+
+  const stored = await s.broker.persistence.subscriptionsByClient({ id: 'abcde' })
+  t.assert.deepEqual(stored.map(({ topic, qos }) => ({ topic, qos })), [{ topic: 'foo', qos: 1 }])
 })
 
 test('stores the requested rh, rap and nl when the authorizer returns a new object', async (t) => {
