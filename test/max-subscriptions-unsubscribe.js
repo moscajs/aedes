@@ -130,6 +130,50 @@ test('unsubscribe: a persistent session sends persistence only the filters it ho
   t.assert.deepEqual(restored, [], 'held filters are gone from persistence')
 })
 
+test('unsubscribe: a persistent session removes a filter whose SUBSCRIBE is still in flight', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'in-flight' } })
+
+  // one read: the UNSUBSCRIBE arrives while the SUBSCRIBE is still being persisted
+  s.conn.write(Buffer.concat([
+    mqtt.generate({ cmd: 'subscribe', messageId: 72, subscriptions: [{ topic: 'a', qos: 1 }] }),
+    mqtt.generate({ cmd: 'unsubscribe', messageId: 73, unsubscriptions: ['a'] })
+  ]))
+  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'suback')
+  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+  await delay(50)
+
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), [], 'not subscribed in memory')
+  t.assert.deepEqual(await s.broker.persistence.subscriptionsByClient({ id: 'in-flight' }), [], 'not subscribed in persistence')
+})
+
+test('unsubscribe: a removed filter frees its maxSubscriptions slot at once', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
+  await subscribe(t, s, 'a', 0)
+  await subscribe(t, s, 'b', 0)
+
+  // one read: the SUBSCRIBE is checked before the broker removal of 'a' completes
+  s.conn.write(Buffer.concat([
+    mqtt.generate({ cmd: 'unsubscribe', messageId: 74, unsubscriptions: ['a'] }),
+    mqtt.generate({ cmd: 'subscribe', messageId: 75, subscriptions: [{ topic: 'c', qos: 0 }] })
+  ]))
+  const packets = [await nextPacketWithTimeOut(s, TIMEOUT), await nextPacketWithTimeOut(s, TIMEOUT)]
+  const suback = packets.find(p => p?.cmd === 'suback')
+  t.assert.deepEqual(suback?.granted, [0], "'c' takes the slot 'a' freed")
+  t.assert.equal(s.client._subscriptionCount, Object.keys(s.client.subscriptions).length)
+})
+
+test('unsubscribe: a persistence failure drops the connection without an UNSUBACK', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'persist-fails' } })
+  await subscribe(t, s, 'a', 1)
+  t.mock.method(s.broker.persistence, 'removeSubscriptions', async () => { throw new Error('store down') })
+
+  const errP = onceOrFail(s.broker, 'clientError')
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 76, unsubscriptions: ['a'] })
+  const [, err] = await errP
+  t.assert.equal(err.message, 'store down')
+  t.assert.strictEqual(await withTimeout(nextPacket(s), TIMEOUT, 'timeout'), null, 'connection closed, no UNSUBACK')
+})
+
 async function brokerWithMonitor (t) {
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
@@ -206,6 +250,8 @@ test('unsubscribe: a failed broker removal keeps the subscription for close() to
 
   const topics = brokerUnsubscribe.mock.calls.map(c => c.arguments[0])
   t.assert.deepEqual(topics, ['a', 'a'], 'the UNSUBSCRIBE, then the close() cleanup')
+  // each failed removal puts the subscription back with its slot
+  t.assert.equal(s.client._subscriptionCount, Object.keys(s.client.subscriptions).length)
 })
 
 test('unsubscribe: a failed broker removal does not clobber a SUBSCRIBE that replaced it', async (t) => {
