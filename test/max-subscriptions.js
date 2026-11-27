@@ -5,6 +5,11 @@ import mqtt from 'mqtt-packet'
 import { Aedes } from '../aedes.js'
 import { connect, createAndConnect, nextPacket, setup, subscribeMultiple } from './helper.js'
 
+// one socket write, so the broker handles the packets in a single parser batch
+function writePipelined (s, packets) {
+  s.conn.write(Buffer.concat(packets.map(packet => mqtt.generate(packet))))
+}
+
 function makeSubs (count, prefix = 'topic') {
   const subscriptions = []
   for (let i = 0; i < count; i++) {
@@ -26,7 +31,7 @@ async function expectSubscribeDropped (t, s, subscriptions, expectedMessage) {
   t.assert.equal(err.message, expectedMessage)
 
   await clientDisconnect
-  t.assert.equal(s.broker.clients['my-client'], undefined, 'client is dropped after exceeding the cap')
+  t.assert.equal(s.broker.clients[client.id], undefined, 'client is dropped after exceeding the cap')
 }
 
 // The only protocol ceiling on filters per packet is Remaining Length (~256 MiB).
@@ -85,9 +90,9 @@ test('maxSubscriptions: pipelined SUBSCRIBEs on a persistent session cannot pass
 
   const packets = []
   for (let p = 0; p < 20; p++) {
-    packets.push(mqtt.generate({ cmd: 'subscribe', messageId: p + 1, subscriptions: makeSubs(3, `p${p}`) }))
+    packets.push({ cmd: 'subscribe', messageId: p + 1, subscriptions: makeSubs(3, `p${p}`) })
   }
-  s.conn.write(Buffer.concat(packets))
+  writePipelined(s, packets)
 
   let granted = 0
   for (let p = 0; p < 20; p++) {
@@ -113,8 +118,8 @@ test('maxSubscriptions: one topic pending in two packets takes one slot', async 
     connect: { clean: false }
   })
 
-  s.conn.write(Buffer.concat([1, 2].map(messageId =>
-    mqtt.generate({ cmd: 'subscribe', messageId, subscriptions: [{ topic: 'same', qos: 0 }] }))))
+  writePipelined(s, [1, 2].map(messageId =>
+    ({ cmd: 'subscribe', messageId, subscriptions: [{ topic: 'same', qos: 0 }] })))
 
   for (let i = 0; i < 2; i++) {
     const suback = await nextPacket(s)
@@ -141,8 +146,8 @@ test('maxSubscriptions: a shared pending slot is held until its last packet sett
     }
   })
 
-  s.conn.write(Buffer.concat([1, 2].map(messageId =>
-    mqtt.generate({ cmd: 'subscribe', messageId, subscriptions: [{ topic: 'shared', qos: 0 }] }))))
+  writePipelined(s, [1, 2].map(messageId =>
+    ({ cmd: 'subscribe', messageId, subscriptions: [{ topic: 'shared', qos: 0 }] })))
   const first = await nextPacket(s)
   t.assert.deepEqual(structuredClone(first.granted), [128])
 
@@ -339,8 +344,8 @@ test('maxSubscriptions: a pending re-subscribe of a live topic takes no extra sl
   })
   await subscribeMultiple(t, s, [{ topic: 'live', qos: 0 }], [0])
 
-  s.conn.write(Buffer.concat(['live', 'new', 'over'].map((topic, i) =>
-    mqtt.generate({ cmd: 'subscribe', messageId: i + 1, subscriptions: [{ topic, qos: 0 }] }))))
+  writePipelined(s, ['live', 'new', 'over'].map((topic, i) =>
+    ({ cmd: 'subscribe', messageId: i + 1, subscriptions: [{ topic, qos: 0 }] })))
 
   const granted = {}
   for (let i = 0; i < 3; i++) {
@@ -377,6 +382,7 @@ test('maxSubscriptions: restored subscriptions are kept and count toward the cap
   await connect(second, opts)
   const client = broker.clients['restore-me']
   t.assert.equal(Object.keys(client.subscriptions).length, 3, 'all stored filters restored')
+  t.assert.equal(client._pendingSubscriptions.size, 0, 'restore takes no reservation')
 
   await subscribeMultiple(t, second, [{ topic: 'topic/0', qos: 0 }], [0])
   await subscribeMultiple(t, second, [{ topic: 'new', qos: 0 }], [128])
@@ -390,8 +396,8 @@ test('maxSubscriptions: a duplicate pipelined UNSUBSCRIBE frees one slot', async
   await subscribeMultiple(t, s, makeSubs(2), [0, 0])
   t.assert.equal(client._subscriptionCount, 2)
 
-  s.conn.write(Buffer.concat([1, 2].map(messageId =>
-    mqtt.generate({ cmd: 'unsubscribe', messageId, unsubscriptions: ['topic/0'] }))))
+  writePipelined(s, [1, 2].map(messageId =>
+    ({ cmd: 'unsubscribe', messageId, unsubscriptions: ['topic/0'] })))
   await nextPacket(s)
   await nextPacket(s)
   t.assert.equal(client._subscriptionCount, 1)
@@ -421,10 +427,10 @@ test('maxSubscriptions: a SUBSCRIBE pipelined behind UNSUBSCRIBE stays tracked',
   const client = s.broker.clients['my-client']
   await subscribeMultiple(t, s, [{ topic: 'a/b', qos: 0 }], [0])
 
-  s.conn.write(Buffer.concat([
-    mqtt.generate({ cmd: 'unsubscribe', messageId: 1, unsubscriptions: ['a/b'] }),
-    mqtt.generate({ cmd: 'subscribe', messageId: 2, subscriptions: [{ topic: 'a/b', qos: 1 }] })
-  ]))
+  writePipelined(s, [
+    { cmd: 'unsubscribe', messageId: 1, unsubscriptions: ['a/b'] },
+    { cmd: 'subscribe', messageId: 2, subscriptions: [{ topic: 'a/b', qos: 1 }] }
+  ])
   await nextPacket(s)
   await nextPacket(s)
 
@@ -439,7 +445,7 @@ test('maxSubscriptions: a SUBSCRIBE pipelined behind UNSUBSCRIBE stays tracked',
 })
 
 // A held filter and a new one in one packet take one slot between them.
-test('maxSubscriptions: a held filter beside a new one takes no slot', async (t) => {
+test('maxSubscriptions: a held filter beside a new one takes no extra slot', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
 
   await subscribeMultiple(t, s, [{ topic: 'a', qos: 0 }], [0])
