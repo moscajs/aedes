@@ -267,8 +267,8 @@ test('maxSubscriptions: 0 disables the bound', async (t) => {
 test('maxSubscriptions: a bad value falls back to the default, it does not disable the cap', async (t) => {
   for (const bad of [-1, NaN, 'lots', 1.5]) {
     const broker = await Aedes.createBroker({ maxSubscriptions: bad })
+    t.after(() => broker.close())
     t.assert.equal(broker.maxSubscriptions, 1000, `${String(bad)} -> default`)
-    await broker.close()
   }
 })
 
@@ -436,4 +436,35 @@ test('maxSubscriptions: a SUBSCRIBE pipelined behind UNSUBSCRIBE stays tracked',
   s.inStream.write({ cmd: 'disconnect' })
   await closed
   t.assert.equal(s.broker.mq._matcher.match('a/b').length, 0, 'nothing left in the trie')
+})
+
+// A held filter and a new one in one packet take one slot between them.
+test('maxSubscriptions: a held filter beside a new one takes no slot', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
+
+  await subscribeMultiple(t, s, [{ topic: 'a', qos: 0 }], [0])
+  await subscribeMultiple(t, s, [{ topic: 'a', qos: 0 }, { topic: 'b', qos: 0 }], [0, 0])
+})
+
+// In-flight SUBSCRIBEs are tracked with the cap off too, so a later
+// UNSUBSCRIBE can see the filter as held (MQTT-3.10.4-1).
+test('maxSubscriptions: in-flight SUBSCRIBEs are tracked with the cap off', async (t) => {
+  let allow
+  const allowed = new Promise(resolve => { allow = resolve })
+  const s = await createAndConnect(t, {
+    broker: {
+      maxSubscriptions: 0,
+      authorizeSubscribe: (client, sub, cb) => allowed.then(() => cb(null, sub))
+    }
+  })
+  const client = s.broker.clients['my-client']
+
+  s.inStream.write({ cmd: 'subscribe', messageId: 24, subscriptions: [{ topic: 'a', qos: 0 }] })
+  await immediate()
+  t.assert.equal(client._pendingSubscriptions.get('a'), 1)
+
+  allow()
+  const suback = await nextPacket(s)
+  t.assert.deepEqual(structuredClone(suback.granted), [0])
+  t.assert.equal(client._pendingSubscriptions.size, 0)
 })
