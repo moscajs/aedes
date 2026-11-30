@@ -18,43 +18,38 @@ function makeSubs (count, prefix = 'topic') {
   return subscriptions
 }
 
-async function expectSubscribeDropped (t, s, subscriptions, expectedMessage) {
-  const clientError = once(s.broker, 'clientError')
-  const clientDisconnect = once(s.broker, 'clientDisconnect')
+// A packet with more new filters than the cap keeps the connection: the extra
+// filters get 0x80 and never reach authorizeSubscribe.
+test('maxSubscriptions: a packet of cap+N new filters gets N x 0x80 and stays connected', async (t) => {
+  let authorized = 0
+  const s = await createAndConnect(t, {
+    broker: {
+      maxSubscriptions: 5,
+      authorizeSubscribe: (client, sub, cb) => {
+        authorized++
+        cb(null, sub)
+      }
+    }
+  })
+  const errors = []
+  s.broker.on('clientError', (client, err) => errors.push(err))
 
-  s.inStream.write({ cmd: 'subscribe', messageId: 24, subscriptions })
-
-  const [client, err] = await clientError
-  t.assert.ok(client, 'clientError is emitted with the client')
-  t.assert.equal(err.message, expectedMessage)
-
-  await clientDisconnect
-  t.assert.equal(s.broker.clients[client.id], undefined, 'client is dropped after exceeding the cap')
-}
-
-// Without the cap, Remaining Length (~256 MiB) is the only bound on filters per packet.
-test('maxSubscriptions: an over-limit SUBSCRIBE packet drops the connection', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
-
-  await expectSubscribeDropped(
-    t, s, makeSubs(6),
-    'maxSubscriptions exceeded: 5 topic filters in a single SUBSCRIBE'
-  )
+  await subscribeMultiple(t, s, makeSubs(8), [0, 0, 0, 0, 0, 128, 128, 128])
+  t.assert.equal(authorized, 5, 'refused filters skip authorizeSubscribe')
+  t.assert.deepEqual(errors, [])
+  t.assert.ok(s.broker.clients['my-client'], 'client stays connected')
+  await subscribeMultiple(t, s, [{ topic: 'topic/0', qos: 0 }], [0])
 })
 
-// On a persistent session the over-limit packet is rejected before any filter is stored.
-test('maxSubscriptions: an over-limit SUBSCRIBE on a persistent session stores nothing', async (t) => {
-  const s = await createAndConnect(t, {
-    broker: { maxSubscriptions: 5 },
-    connect: { clean: false }
-  })
+// Held filters always pass, so a packet re-sending more of them than the cap
+// (a restored session after the cap was lowered) is granted in full.
+test('maxSubscriptions: a packet of more held filters than the cap is fully granted', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 3 } })
+  await subscribeMultiple(t, s, makeSubs(3), [0, 0, 0])
 
-  await expectSubscribeDropped(
-    t, s, makeSubs(6),
-    'maxSubscriptions exceeded: 5 topic filters in a single SUBSCRIBE'
-  )
-  const stored = await s.broker.persistence.subscriptionsByClient({ id: 'my-client' })
-  t.assert.deepEqual(stored ?? [], [])
+  s.broker.maxSubscriptions = 2
+  await subscribeMultiple(t, s, makeSubs(3), [0, 0, 0])
+  await subscribeMultiple(t, s, [{ topic: 'new', qos: 0 }], [128])
 })
 
 // Past the running total, filters get the MQTT 3.1.1 per-filter failure code.
@@ -158,7 +153,6 @@ test('maxSubscriptions: a shared pending slot is held until its last packet sett
   t.assert.deepEqual(Object.keys(s.broker.clients['my-client'].subscriptions), ['shared'])
 })
 
-// A filter the authorizer denies gives its slot back.
 test('maxSubscriptions: a denied filter releases its slot', async (t) => {
   const s = await createAndConnect(t, {
     broker: {
@@ -171,7 +165,6 @@ test('maxSubscriptions: a denied filter releases its slot', async (t) => {
   await subscribeMultiple(t, s, [{ topic: 'allowed', qos: 0 }], [0])
 })
 
-// Unsubscribing frees the slot for a new topic.
 test('maxSubscriptions: unsubscribing frees a slot', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
 
@@ -182,7 +175,6 @@ test('maxSubscriptions: unsubscribing frees a slot', async (t) => {
   await subscribeMultiple(t, s, [{ topic: 'second', qos: 0 }], [0])
 })
 
-// The server-side client.subscribe() API is capped like the wire path.
 test('maxSubscriptions: client.subscribe() counts against the cap', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
   const client = s.broker.clients['my-client']
@@ -195,8 +187,11 @@ test('maxSubscriptions: client.subscribe() counts against the cap', async (t) =>
   t.assert.deepEqual(subs.map(sub => sub.qos), [128])
   t.assert.equal(client.subscriptions.api, undefined)
 
-  const err = await new Promise(resolve => client.subscribe([{ topic: 'x', qos: 0 }, { topic: 'y', qos: 0 }], resolve))
-  t.assert.equal(err.message, 'maxSubscriptions exceeded: 1 topic filters in a single SUBSCRIBE')
+  const second = once(s.broker, 'subscribe')
+  const err = await new Promise(resolve => client.subscribe([{ topic: 'wire', qos: 0 }, { topic: 'x', qos: 0 }, { topic: 'y', qos: 0 }], resolve))
+  t.assert.equal(err, undefined, 'no error past the cap')
+  const [more] = await second
+  t.assert.deepEqual(more.map(sub => sub.qos), [0, 128, 128])
 })
 
 // $SYS/<aedes.id>/new/subscribes lists only subscriptions that were created or
@@ -213,8 +208,8 @@ test('maxSubscriptions: $SYS new/subscribes lists only new or changed filters', 
   // a replay and a filter over the cap: nothing new, nothing broadcast
   await subscribeMultiple(t, s, makeSubs(2), [0, 0])
   await subscribeMultiple(t, s, [{ topic: 'over', qos: 0 }], [128])
-  // a qos change is a changed subscription
-  await subscribeMultiple(t, s, [{ topic: 'topic/0', qos: 1 }], [1])
+  // a qos change is a changed subscription; the unchanged one beside it is left out
+  await subscribeMultiple(t, s, [{ topic: 'topic/0', qos: 1 }, { topic: 'topic/1', qos: 0 }], [1, 0])
   await immediate()
 
   t.assert.deepEqual(broadcasts, [
@@ -223,52 +218,21 @@ test('maxSubscriptions: $SYS new/subscribes lists only new or changed filters', 
   ])
 })
 
-// Re-subscribing a topic the client already holds must not consume a new slot,
-// so a legitimate re-subscribe at the cap is not treated as an overflow.
-test('maxSubscriptions: re-subscribing an existing topic does not consume a slot', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
-
-  await subscribeMultiple(t, s, makeSubs(2), [0, 0])
-
-  // Same two topics again: still at 2/2, must be accepted (suback, no error).
-  await subscribeMultiple(t, s, makeSubs(2), [0, 0])
-
-  // Now a genuinely new topic would push to 3/2: refused.
-  await subscribeMultiple(t, s, [{ topic: 'brand/new', qos: 0 }], [128])
-})
-
-// Requests at or under the cap succeed normally.
-test('maxSubscriptions: subscriptions at the cap are granted normally', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
-
-  await subscribeMultiple(t, s, makeSubs(5), [0, 0, 0, 0, 0])
-})
-
-// The default cap (1000) protects a stock broker — a packet above it is dropped.
-test('maxSubscriptions: the default cap applies when not configured', async (t) => {
+// Unlimited unless configured, like EMQX and VerneMQ.
+test('maxSubscriptions: the default is unlimited', async (t) => {
   const s = await createAndConnect(t)
+  t.assert.equal(s.broker.maxSubscriptions, 0)
 
-  await expectSubscribeDropped(
-    t, s, makeSubs(1001),
-    'maxSubscriptions exceeded: 1000 topic filters in a single SUBSCRIBE'
-  )
-})
-
-// 0 opts out of the bound, restoring pre-fix behaviour.
-test('maxSubscriptions: 0 disables the bound', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 0 } })
-
-  // 1001 is above the default (1000) — with 0 it must still be granted.
   const subs = makeSubs(1001)
   await subscribeMultiple(t, s, subs, subs.map(() => 0))
 })
 
-// A bad value falls back to the default instead of disabling the cap.
-test('maxSubscriptions: a bad value falls back to the default, it does not disable the cap', async (t) => {
-  for (const bad of [-1, NaN, 'lots', 1.5]) {
+// A bad value means unlimited, the same as the default.
+test('maxSubscriptions: a bad value falls back to unlimited', async (t) => {
+  for (const bad of [-1, NaN, Infinity, 'lots', '5000', 1.5]) {
     const broker = await Aedes.createBroker({ maxSubscriptions: bad })
     t.after(() => broker.close())
-    t.assert.equal(broker.maxSubscriptions, 1000, `${String(bad)} -> default`)
+    t.assert.equal(broker.maxSubscriptions, 0, `${String(bad)} -> unlimited`)
   }
 })
 
@@ -315,7 +279,6 @@ test('maxSubscriptions: denied filters are not persisted', async (t) => {
   t.assert.deepEqual(stored.map(sub => sub.topic), ['allowed'])
 })
 
-// A reservation is released when the persistence write fails.
 test('maxSubscriptions: a failed persistence write releases its slot', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 5 },
@@ -331,28 +294,8 @@ test('maxSubscriptions: a failed persistence write releases its slot', async (t)
   t.assert.equal(client._pendingSubscriptions.size, 0)
 })
 
-// A pipelined re-subscribe of a live topic takes no second slot while pending.
-test('maxSubscriptions: a pending re-subscribe of a live topic takes no extra slot', async (t) => {
-  const s = await createAndConnect(t, {
-    broker: { maxSubscriptions: 2 },
-    connect: { clean: false }
-  })
-  await subscribeMultiple(t, s, [{ topic: 'live', qos: 0 }], [0])
-
-  writePipelined(s, ['live', 'new', 'over'].map((topic, i) =>
-    ({ cmd: 'subscribe', messageId: i + 1, subscriptions: [{ topic, qos: 0 }] })))
-
-  const granted = {}
-  for (let i = 0; i < 3; i++) {
-    const suback = await nextPacket(s)
-    granted[suback.messageId] = suback.granted[0]
-  }
-  t.assert.deepEqual(granted, { 1: 0, 2: 0, 3: 128 })
-})
-
-// Duplicate filters in one packet are deduped before the per-packet check.
-test('maxSubscriptions: duplicate filters count once against the per-packet cap', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
+test('maxSubscriptions: a filter repeated in one packet counts once', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
   const same = Array.from({ length: 6 }, () => ({ topic: 'same', qos: 0 }))
 
   await subscribeMultiple(t, s, same, [0])
@@ -511,4 +454,36 @@ test('maxSubscriptions: at the cap a pending re-subscribe passes and a new filte
     granted[suback.messageId] = suback.granted[0]
   }
   t.assert.deepEqual(granted, { 1: 0, 2: 128 })
+})
+
+// Below the cap, a pending re-subscribe of a live topic is not counted again.
+test('maxSubscriptions: below the cap a pending re-subscribe and a new filter both pass', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: { maxSubscriptions: 2 },
+    connect: { clean: false }
+  })
+  await subscribeMultiple(t, s, [{ topic: 'live', qos: 0 }], [0])
+
+  writePipelined(s, ['live', 'new'].map((topic, i) =>
+    ({ cmd: 'subscribe', messageId: i + 1, subscriptions: [{ topic, qos: 0 }] })))
+
+  const granted = {}
+  for (let i = 0; i < 2; i++) {
+    const suback = await nextPacket(s)
+    granted[suback.messageId] = suback.granted[0]
+  }
+  t.assert.deepEqual(granted, { 1: 0, 2: 0 })
+})
+
+// A malformed filter closes the connection whether or not the cap refuses it.
+test('maxSubscriptions: a malformed filter past the cap still closes the connection', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
+  await subscribeMultiple(t, s, [{ topic: 'held', qos: 0 }], [0])
+
+  const clientError = once(s.broker, 'clientError')
+  s.inStream.write({ cmd: 'subscribe', messageId: 25, subscriptions: [{ topic: 'a/#/b', qos: 0 }] })
+  // a SUBACK instead of the error fails here rather than hanging
+  const first = await Promise.race([clientError.then(([, err]) => err), nextPacket(s)])
+  t.assert.ok(first instanceof Error, 'clientError, not a SUBACK')
+  t.assert.match(first.message, /SUBSCRIBE/)
 })
