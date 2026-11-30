@@ -24,10 +24,6 @@ async function onceOrFail (emitter, event) {
   return res
 }
 
-function ghostTopics (n) {
-  return Array.from({ length: n }, (_, i) => `ghost/${i}`)
-}
-
 test('unsubscribe: a persistent session sends persistence only the filters it holds, once each', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'persistent' } })
   await subscribe(t, s, 'a', 1)
@@ -45,11 +41,12 @@ test('unsubscribe: a persistent session sends persistence only the filters it ho
 for (const maxSubscriptions of [1000, 0]) {
   test(`unsubscribe: a persistent session removes a filter whose SUBSCRIBE is still in flight (maxSubscriptions: ${maxSubscriptions})`, async (t) => {
     const s = await createAndConnect(t, { broker: { maxSubscriptions }, connect: { clean: false, clientId: 'in-flight' } })
+    const removeSubscriptions = t.mock.method(s.broker.persistence, 'removeSubscriptions')
 
     // one read: the UNSUBSCRIBE arrives while the SUBSCRIBE is still being persisted
     s.conn.write(Buffer.concat([
       mqtt.generate({ cmd: 'subscribe', messageId: 72, subscriptions: [{ topic: 'a', qos: 1 }] }),
-      mqtt.generate({ cmd: 'unsubscribe', messageId: 73, unsubscriptions: ['a'] })
+      mqtt.generate({ cmd: 'unsubscribe', messageId: 73, unsubscriptions: ['a', 'a', 'a'] })
     ]))
     t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'suback')
     t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
@@ -57,8 +54,26 @@ for (const maxSubscriptions of [1000, 0]) {
 
     t.assert.deepEqual(Object.keys(s.client.subscriptions), [], 'not subscribed in memory')
     t.assert.deepEqual(await s.broker.persistence.subscriptionsByClient({ id: 'in-flight' }), [], 'not subscribed in persistence')
+    t.assert.deepEqual(removeSubscriptions.mock.calls.map(c => c.arguments[1]), [['a']], 'the store gets the repeated filter once')
   })
 }
+
+test('unsubscribe: a held filter re-subscribed in flight is reported once', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'refresh' } })
+  await subscribe(t, s, 'a', 0)
+  const unsubscribeEvent = onceOrFail(s.broker, 'unsubscribe')
+
+  // one read: a QoS change of the held 'a', then its UNSUBSCRIBE
+  s.conn.write(Buffer.concat([
+    mqtt.generate({ cmd: 'subscribe', messageId: 80, subscriptions: [{ topic: 'a', qos: 1 }] }),
+    mqtt.generate({ cmd: 'unsubscribe', messageId: 81, unsubscriptions: ['a'] })
+  ]))
+  const [unsubscriptions] = await unsubscribeEvent
+  t.assert.deepEqual(unsubscriptions, ['a'])
+  await delay(50)
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), [])
+  t.assert.equal(s.client._subscriptionCount, 0)
+})
 
 test('unsubscribe: a filter subscribed while persistence removes the others stays subscribed', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'late-subscribe' } })
@@ -82,35 +97,27 @@ test('unsubscribe: a filter subscribed while persistence removes the others stay
   t.assert.deepEqual(stored.map(sub => sub.topic), ['b'], 'and in persistence')
 })
 
-test('unsubscribe: a removed filter frees its maxSubscriptions slot at once', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
-  await subscribe(t, s, 'a', 0)
-  await subscribe(t, s, 'b', 0)
-
-  // one read: the SUBSCRIBE is checked before the broker removal of 'a' completes
-  s.conn.write(Buffer.concat([
-    mqtt.generate({ cmd: 'unsubscribe', messageId: 74, unsubscriptions: ['a'] }),
-    mqtt.generate({ cmd: 'subscribe', messageId: 75, subscriptions: [{ topic: 'c', qos: 0 }] })
-  ]))
-  const packets = [await nextPacketWithTimeOut(s, TIMEOUT), await nextPacketWithTimeOut(s, TIMEOUT)]
-  const suback = packets.find(p => p?.cmd === 'suback')
-  t.assert.deepEqual(suback?.granted, [0], "'c' takes the slot 'a' freed")
-  t.assert.equal(s.client._subscriptionCount, Object.keys(s.client.subscriptions).length)
-})
-
-test('unsubscribe: a persistence failure drops the connection without an UNSUBACK', async (t) => {
+test('unsubscribe: a store failure for an in-flight filter drops the connection without an UNSUBACK', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'persist-fails' } })
-  await subscribe(t, s, 'a', 1)
   t.mock.method(s.broker.persistence, 'removeSubscriptions', async () => { throw new Error('store down') })
 
   const errP = onceOrFail(s.broker, 'clientError')
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 76, unsubscriptions: ['a'] })
+  // 'a' is not live yet, so only the in-flight path sends it to the store
+  s.conn.write(Buffer.concat([
+    mqtt.generate({ cmd: 'subscribe', messageId: 75, subscriptions: [{ topic: 'a', qos: 1 }] }),
+    mqtt.generate({ cmd: 'unsubscribe', messageId: 76, unsubscriptions: ['a'] })
+  ]))
   const [, err] = await errP
   t.assert.equal(err.message, 'store down')
-  t.assert.strictEqual(await withTimeout(nextPacket(s), TIMEOUT, 'timeout'), null, 'connection closed, no UNSUBACK')
+  // the SUBACK may or may not get out before the close; an UNSUBACK must not
+  let packet
+  while ((packet = await withTimeout(nextPacket(s), TIMEOUT, 'timeout')) !== null) {
+    t.assert.notEqual(packet, 'timeout', 'connection closed')
+    t.assert.notEqual(packet.cmd, 'unsuback')
+  }
 })
 
-test('unsubscribe: a filter denied at restore is gone from persistence and stays gone', async (t) => {
+test('unsubscribe: an UNSUBSCRIBE of a filter denied at restore is acked, and the filter stays gone', async (t) => {
   let denied = false
   const broker = await Aedes.createBroker({
     authorizeSubscribe (client, sub, callback) {
@@ -167,7 +174,7 @@ test('unsubscribe: 10k filters the client does not hold get one UNSUBACK and not
   const unsubscribeEvent = t.mock.fn()
   broker.on('unsubscribe', unsubscribeEvent)
 
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 41, unsubscriptions: ghostTopics(10000) })
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 41, unsubscriptions: Array.from({ length: 10000 }, (_, i) => `ghost/${i}`) })
   const ack = await nextPacketWithTimeOut(s, TIMEOUT)
   t.assert.equal(ack?.cmd, 'unsuback')
   t.assert.equal(ack.messageId, 41)

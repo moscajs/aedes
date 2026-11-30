@@ -132,8 +132,8 @@ Unsubscribe client to the list of topics.
 
 `unsubscriptions` can be:
 
-1. a single object in the format `{ topic: topic, qos: qos }`
-2. an array of the above
+1. a single topic string
+2. an array of topic strings
 3. a full [`UNSUBSCRIBE`][UNSUBSCRIBE]
 
 `callback`  will be invoked when the unsubscriptions are completed.

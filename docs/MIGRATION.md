@@ -32,7 +32,8 @@ The release that fixes GHSA-c2x5-2w4r-hm72 changes what an `UNSUBSCRIBE`
 reports. The `unsubscribe` event and `$SYS/<aedes.id>/new/unsubscribes` now
 list only the filters the client actually held and that were removed, once
 each; neither fires when nothing matched. Before, both
-carried the requested list as sent. The `subscribe` event is unchanged.
+carried the requested list as sent. The same applies to server-side
+`client.unsubscribe()`. The `subscribe` event is unchanged.
 
 For `clean: false` sessions, `persistence.removeSubscriptions` now receives
 only the filters the client holds (or is still subscribing to), deduplicated,

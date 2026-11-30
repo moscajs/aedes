@@ -212,9 +212,9 @@ Server publishes a SYS topic `$SYS/<aedes.id>/new/subscribes` to inform a client
 
 Emitted when `client` successfully unsubscribes from one or more topics in server.
 
-`unsubscriptions` is an array of the topic filters that were actually subscribed and have been removed, once each. Duplicates and filters the client was not subscribed to are left out, and when no filter matched the event is not emitted at all.
+`unsubscriptions` is an array of the topic filters that were actually subscribed and have been removed. Duplicates and filters the client was not subscribed to are left out, and when no filter matched the event is not emitted at all.
 
-An `UNSUBSCRIBE` with any number of valid filters is answered with an `UNSUBACK` ([MQTT-3.10.4-5]). A filter the client does not hold costs one lookup and nothing else ([MQTT-3.10.4-1]): it is left out of this event and of the `$SYS` broadcast below, and it is not sent to persistence.
+An `UNSUBSCRIBE` with any number of valid filters is answered with an `UNSUBACK` ([MQTT-3.10.4-5]), unless removing them from persistence fails: then `clientError` is emitted and the connection is closed. A filter the client does not hold, or is not still subscribing to, needs no further processing ([MQTT-3.10.4-1]): it is left out of this event and of the `$SYS` broadcast below, and it is not sent to persistence.
 
 Server publishes a SYS topic `$SYS/<aedes.id>/new/unsubscribes` to inform a client successfully unsubscribed from one or more topics. The payload is a JSON that has `clientId` and `subs` props, `subs` equals to `unsubscriptions` array; it is not published when the event is not emitted.
 
