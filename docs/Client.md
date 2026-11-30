@@ -138,7 +138,9 @@ Unsubscribe client to the list of topics.
 
 `callback`  will be invoked when the unsubscriptions are completed.
 
-Topics the client is not subscribed to are skipped and do not appear in the broker's [`unsubscribe`](./Aedes.md#event-unsubscribe) event. A list of topics only updates the live subscriptions, not the persistence; a full `UNSUBSCRIBE` packet with a `messageId` updates both.
+Topics the client is not subscribed to are skipped and do not appear in the broker's [`unsubscribe`](./Aedes.md#event-unsubscribe) event.
+
+Without a `messageId`, only the live subscription is removed: on a `clean: false` session the stored filter stays, frees no persistence space, and comes back when the session is restored (session restore is not capped by `maxSubscriptions`). To remove it from the store too, also call `await broker.persistence.removeSubscriptions(client, topics)`. Do not pass a `messageId` for this: it makes the broker send the client an `UNSUBACK` for an `UNSUBSCRIBE` it never sent, whose id may collide with one of its own.
 
 ## client.close ([callback])
 

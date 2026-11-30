@@ -189,21 +189,6 @@ test('$SYS/unsubscribes: pipelined UNSUBSCRIBEs of one held filter report it onc
   t.assert.equal(unsubscribe.mock.callCount(), 1)
 })
 
-test('unsubscribe: a failed broker removal keeps the subscription for close() to retry', async (t) => {
-  const s = await createAndConnect(t, { connect: { clientId: 'failing' } })
-  await subscribe(t, s, 'a', 0)
-  const brokerUnsubscribe = t.mock.method(s.broker, 'unsubscribe', (topic, func, done) => done(new Error('boom')))
-
-  const disconnectP = onceOrFail(s.broker, 'clientDisconnect')
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 90, unsubscriptions: ['a'] })
-  await disconnectP
-
-  const topics = brokerUnsubscribe.mock.calls.map(c => c.arguments[0])
-  t.assert.deepEqual(topics, ['a', 'a'], 'the UNSUBSCRIBE, then the close() cleanup')
-  // each failed removal puts the subscription back with its slot
-  t.assert.equal(s.client._subscriptionCount, Object.keys(s.client.subscriptions).length)
-})
-
 test('unsubscribe: a failed broker removal does not clobber a SUBSCRIBE that replaced it', async (t) => {
   const s = await createAndConnect(t, { connect: { clientId: 'resubscribed' } })
   await subscribe(t, s, 'a', 0)

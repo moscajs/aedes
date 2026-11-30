@@ -38,7 +38,7 @@ const defaultOptions = {
 }
 const version = pkg.version
 
-// a value that is not a non-negative integer falls back to the option's default
+// a negative, NaN or string value is not a usable bound: take the option's default
 function nonNegativeIntOr (value, fallback) {
   return Number.isInteger(value) && value >= 0 ? value : fallback
 }
