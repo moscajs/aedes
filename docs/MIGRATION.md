@@ -16,7 +16,7 @@ on by default at `1000`:
   non-negative integer, such as `Infinity` or a string read from an
   environment variable (`'5000'`), falls back to `1000`.
 
-Independently of the option, `$SYS/<broker id>/new/subscribes` now lists only
+Independently of the option, `$SYS/<aedes.id>/new/subscribes` now lists only
 the subscriptions a `SUBSCRIBE` created or changed, and is not published when
 there are none (a replayed `SUBSCRIBE`, or one where every filter was refused).
 Filters denied by `authorizeSubscribe` are no longer stored in the persistence.

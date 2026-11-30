@@ -18,8 +18,6 @@ function makeSubs (count, prefix = 'topic') {
   return subscriptions
 }
 
-// Sends the SUBSCRIBE, expects the client to be dropped with a clientError
-// carrying `expectedMessage`, and waits for the client to be unregistered.
 async function expectSubscribeDropped (t, s, subscriptions, expectedMessage) {
   const clientError = once(s.broker, 'clientError')
   const clientDisconnect = once(s.broker, 'clientDisconnect')
@@ -34,7 +32,7 @@ async function expectSubscribeDropped (t, s, subscriptions, expectedMessage) {
   t.assert.equal(s.broker.clients[client.id], undefined, 'client is dropped after exceeding the cap')
 }
 
-// The only protocol ceiling on filters per packet is Remaining Length (~256 MiB).
+// Without the cap, Remaining Length (~256 MiB) is the only bound on filters per packet.
 test('maxSubscriptions: an over-limit SUBSCRIBE packet drops the connection', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
 
@@ -59,10 +57,7 @@ test('maxSubscriptions: an over-limit SUBSCRIBE on a persistent session stores n
   t.assert.deepEqual(stored ?? [], [])
 })
 
-// The cap also applies cumulatively: repeated SUBSCRIBE packets over one
-// connection must not accumulate more live subscriptions than the cap, which is
-// the growth that drives the broker into a memory/GC death spiral. Filters past
-// the cap get the MQTT 3.1.1 per-filter failure code instead of a disconnect.
+// Past the running total, filters get the MQTT 3.1.1 per-filter failure code.
 test('maxSubscriptions: filters past the per-client cap are refused with 0x80', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
 
@@ -204,7 +199,7 @@ test('maxSubscriptions: client.subscribe() counts against the cap', async (t) =>
   t.assert.equal(err.message, 'maxSubscriptions exceeded: 1 topic filters in a single SUBSCRIBE')
 })
 
-// $SYS/<id>/new/subscribes lists only subscriptions that were created or
+// $SYS/<aedes.id>/new/subscribes lists only subscriptions that were created or
 // changed, so replaying a SUBSCRIBE (which takes no new slot) causes no fan-out.
 test('maxSubscriptions: $SYS new/subscribes lists only new or changed filters', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
@@ -436,6 +431,7 @@ test('maxSubscriptions: a SUBSCRIBE pipelined behind UNSUBSCRIBE stays tracked',
 
   t.assert.equal(client.subscriptions['a/b']?.qos, 1, 'the later SUBSCRIBE wins')
   t.assert.equal(client._subscriptionCount, 1)
+  // mqemitter has no public listener count; the leak lives in its matcher
   t.assert.equal(s.broker.mq._matcher.match('a/b').length, 1, 'one routed listener')
 
   const closed = once(s.broker, 'clientDisconnect')
@@ -455,22 +451,64 @@ test('maxSubscriptions: a held filter beside a new one takes no extra slot', asy
 // In-flight SUBSCRIBEs are tracked with the cap off too, so a later
 // UNSUBSCRIBE can see the filter as held (MQTT-3.10.4-1).
 test('maxSubscriptions: in-flight SUBSCRIBEs are tracked with the cap off', async (t) => {
-  let allow
+  let allow, called
   const allowed = new Promise(resolve => { allow = resolve })
+  const authorizing = new Promise(resolve => { called = resolve })
   const s = await createAndConnect(t, {
     broker: {
       maxSubscriptions: 0,
-      authorizeSubscribe: (client, sub, cb) => allowed.then(() => cb(null, sub))
+      authorizeSubscribe: (client, sub, cb) => {
+        called()
+        allowed.then(() => cb(null, sub))
+      }
     }
   })
   const client = s.broker.clients['my-client']
 
   s.inStream.write({ cmd: 'subscribe', messageId: 24, subscriptions: [{ topic: 'a', qos: 0 }] })
-  await immediate()
+  await authorizing
   t.assert.equal(client._pendingSubscriptions.get('a'), 1)
 
   allow()
   const suback = await nextPacket(s)
   t.assert.deepEqual(structuredClone(suback.granted), [0])
   t.assert.equal(client._pendingSubscriptions.size, 0)
+})
+
+// An authorizeSubscribe that calls back twice releases its filter once.
+test('maxSubscriptions: a double authorizeSubscribe callback releases once', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: {
+      maxSubscriptions: 2,
+      authorizeSubscribe: (client, sub, cb) => {
+        cb(null, sub)
+        cb(null, sub)
+      }
+    }
+  })
+  const client = s.broker.clients['my-client']
+
+  await subscribeMultiple(t, s, [{ topic: 'a', qos: 0 }], [0])
+  await immediate()
+  t.assert.equal(client._pendingSubscriptions.size, 0)
+  t.assert.equal(client._subscriptionCount, 1)
+})
+
+// At the cap, a pending re-subscribe still passes and a new filter is refused.
+test('maxSubscriptions: at the cap a pending re-subscribe passes and a new filter does not', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: { maxSubscriptions: 1 },
+    connect: { clean: false }
+  })
+  await subscribeMultiple(t, s, [{ topic: 'live', qos: 0 }], [0])
+
+  writePipelined(s, ['live', 'new'].map((topic, i) =>
+    ({ cmd: 'subscribe', messageId: i + 1, subscriptions: [{ topic, qos: 0 }] })))
+
+  const granted = {}
+  for (let i = 0; i < 2; i++) {
+    const suback = await nextPacket(s)
+    granted[suback.messageId] = suback.granted[0]
+  }
+  t.assert.deepEqual(granted, { 1: 0, 2: 128 })
 })
