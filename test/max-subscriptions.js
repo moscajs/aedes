@@ -258,27 +258,6 @@ test('maxSubscriptions: a topic rewritten by authorizeSubscribe releases its slo
   t.assert.equal(client._pendingSubscriptions.size, 0)
 })
 
-// A filter denied by authorizeSubscribe holds no slot, so it must not be
-// persisted either, or a persistent session grows past the cap.
-test('maxSubscriptions: denied filters are not persisted', async (t) => {
-  const s = await createAndConnect(t, {
-    broker: {
-      maxSubscriptions: 5,
-      authorizeSubscribe: (client, sub, cb) => cb(null, sub.topic.startsWith('denied/') ? null : sub)
-    },
-    connect: { clean: false }
-  })
-
-  for (let p = 0; p < 3; p++) {
-    s.inStream.write({ cmd: 'subscribe', messageId: 24, subscriptions: [{ topic: 'allowed', qos: 1 }, ...makeSubs(3, `denied/${p}`)] })
-    const suback = await nextPacket(s)
-    t.assert.deepEqual(structuredClone(suback.granted), [1, 128, 128, 128])
-  }
-
-  const stored = await s.broker.persistence.subscriptionsByClient(s.broker.clients['my-client'])
-  t.assert.deepEqual(stored.map(sub => sub.topic), ['allowed'])
-})
-
 test('maxSubscriptions: a failed persistence write releases its slot', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 5 },
@@ -486,4 +465,27 @@ test('maxSubscriptions: a malformed filter past the cap still closes the connect
   const first = await Promise.race([clientError.then(([, err]) => err), nextPacket(s)])
   t.assert.ok(first instanceof Error, 'clientError, not a SUBACK')
   t.assert.match(first.message, /SUBSCRIBE/)
+})
+
+// A stored filter denied on restore is removed (GHSA-mc7q) and takes no slot.
+test('maxSubscriptions: a filter denied on restore takes no slot', async (t) => {
+  const broker = await Aedes.createBroker({ maxSubscriptions: 2 })
+  t.after(() => broker.close())
+  const opts = { connect: { clean: false, clientId: 'restore-deny' } }
+
+  const first = setup(broker)
+  await connect(first, opts)
+  await subscribeMultiple(t, first, makeSubs(2), [0, 0])
+  const gone = once(broker, 'clientDisconnect')
+  first.inStream.write({ cmd: 'disconnect' })
+  await gone
+
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, sub.topic === 'topic/0' ? null : sub)
+  const second = setup(broker)
+  await connect(second, opts)
+  const client = broker.clients['restore-deny']
+  t.assert.equal(client._subscriptionCount, 1)
+  t.assert.equal(client._pendingSubscriptions.size, 0)
+
+  await subscribeMultiple(t, second, [{ topic: 'new', qos: 0 }], [0])
 })
