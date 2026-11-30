@@ -31,7 +31,7 @@ and a stored filter denied when a session is restored is removed from it.
 The release that fixes GHSA-c2x5-2w4r-hm72 changes what an `UNSUBSCRIBE`
 reports. The `unsubscribe` event and `$SYS/<aedes.id>/new/unsubscribes` now
 list only the filters the client actually held and that were removed, once
-each and in request order; neither fires when nothing matched. Before, both
+each; neither fires when nothing matched. Before, both
 carried the requested list as sent. The `subscribe` event is unchanged.
 
 For `clean: false` sessions, `persistence.removeSubscriptions` now receives

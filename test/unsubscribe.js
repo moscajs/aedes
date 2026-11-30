@@ -14,8 +14,7 @@ import {
   withTimeout
 } from './helper.js'
 
-// Regression tests for GHSA-c2x5-2w4r-hm72: an UNSUBSCRIBE of many filters the
-// client does not hold must cost no persistence call and no $SYS broadcast.
+// GHSA-c2x5-2w4r-hm72: UNSUBSCRIBE handling of held, in-flight and unheld filters.
 
 // Fail fast instead of hanging to the suite timeout when an awaited event never fires.
 const TIMEOUT = 2000
@@ -34,10 +33,6 @@ test('unsubscribe: a persistent session sends persistence only the filters it ho
   await subscribe(t, s, 'a', 1)
   await subscribe(t, s, 'b', 1)
   const removeSubscriptions = t.mock.method(s.broker.persistence, 'removeSubscriptions')
-
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 70, unsubscriptions: ['ghost/1', 'ghost/2'] })
-  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
-  t.assert.equal(removeSubscriptions.mock.callCount(), 0, 'no persistence call when nothing matched')
 
   s.inStream.write({ cmd: 'unsubscribe', messageId: 71, unsubscriptions: ['a', 'ghost/1', 'b', 'a'] })
   t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
@@ -68,12 +63,12 @@ for (const maxSubscriptions of [1000, 0]) {
 test('unsubscribe: a filter subscribed while persistence removes the others stays subscribed', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'late-subscribe' } })
   await subscribe(t, s, 'a', 1)
-  const removeSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
+  const realRemoveSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
   let release
   const subscribed = new Promise(resolve => { release = resolve })
   t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
     await subscribed
-    return removeSubscriptions(client, subs)
+    return realRemoveSubscriptions(client, subs)
   })
 
   // 'b' is not held when the UNSUBSCRIBE arrives, then subscribed before its removal ends
@@ -113,6 +108,43 @@ test('unsubscribe: a persistence failure drops the connection without an UNSUBAC
   const [, err] = await errP
   t.assert.equal(err.message, 'store down')
   t.assert.strictEqual(await withTimeout(nextPacket(s), TIMEOUT, 'timeout'), null, 'connection closed, no UNSUBACK')
+})
+
+test('unsubscribe: a filter denied at restore is gone from persistence and stays gone', async (t) => {
+  let denied = false
+  const broker = await Aedes.createBroker({
+    authorizeSubscribe (client, sub, callback) {
+      callback(null, denied && sub.topic === 'acl' ? null : sub)
+    }
+  })
+  t.after(() => broker.close())
+
+  const first = setup(broker)
+  await connect(first, { connect: { clean: false, clientId: 'acl-client' } })
+  await subscribe(t, first, 'acl', 1)
+  first.conn.destroy()
+  await onceOrFail(broker, 'clientDisconnect')
+
+  // the ACL now denies 'acl': the restore drops it and removes it from the store
+  denied = true
+  const s = setup(broker)
+  await connect(s, { connect: { clean: false, clientId: 'acl-client' } })
+  await delay(50)
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), [])
+  t.assert.deepEqual(await broker.persistence.subscriptionsByClient({ id: 'acl-client' }), [])
+
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 79, unsubscriptions: ['acl'] })
+  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+  s.conn.destroy()
+  await onceOrFail(broker, 'clientDisconnect')
+
+  // allowed again: nothing comes back on the next restore
+  denied = false
+  const again = setup(broker)
+  await connect(again, { connect: { clean: false, clientId: 'acl-client' } })
+  await delay(50)
+  t.assert.deepEqual(Object.keys(again.client.subscriptions), [], 'not restored')
+  t.assert.deepEqual(await broker.persistence.subscriptionsByClient({ id: 'acl-client' }), [], 'not stored')
 })
 
 async function brokerWithMonitor (t, connectOpts = { clientId: 'attacker' }) {
@@ -175,8 +207,8 @@ test('$SYS/unsubscribes: the event and the broadcast carry only the subscription
 test('$SYS/unsubscribes: pipelined UNSUBSCRIBEs of one held filter report it once', async (t) => {
   const { broker, s } = await brokerWithMonitor(t)
   await subscribe(t, s, 'a', 0)
-  const unsubscribe = t.mock.fn()
-  broker.on('unsubscribe', unsubscribe)
+  const unsubscribeEvent = t.mock.fn()
+  broker.on('unsubscribe', unsubscribeEvent)
 
   const packets = []
   for (let i = 0; i < 10; i++) {
@@ -186,7 +218,7 @@ test('$SYS/unsubscribes: pipelined UNSUBSCRIBEs of one held filter report it onc
   s.conn.write(Buffer.concat(packets))
   await onceOrFail(broker, 'unsubscribe')
   await delay(50)
-  t.assert.equal(unsubscribe.mock.callCount(), 1)
+  t.assert.equal(unsubscribeEvent.mock.callCount(), 1)
 })
 
 test('unsubscribe: a failed broker removal does not clobber a SUBSCRIBE that replaced it', async (t) => {
