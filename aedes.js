@@ -29,9 +29,9 @@ const defaultOptions = {
   // ceiling. Well above what a pipelining publisher reaches, because MQTT
   // 3.1.1 has no way to advertise the window to the client. 0 = unlimited.
   maxInflightInbound: 1000,
-  // Topic filters per client and per SUBSCRIBE/UNSUBSCRIBE packet; bounds the
-  // subscription map and routing trie. 0 = unlimited.
-  maxSubscriptions: 1000,
+  // Distinct topic filters per client; filters past it get SUBACK 0x80.
+  // 0 = unlimited.
+  maxSubscriptions: 0,
   maxClientsIdLength: 23,
   maxTopicLevels: 100,
   keepaliveLimit: 0
