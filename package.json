@@ -116,7 +116,7 @@
 		"aedes-packet": "^4.0.1",
 		"aedes-persistence": "^11.0.0",
 		"mqemitter": "^7.1.0",
-		"mqtt-packet": "github:mqttjs/mqtt-packet#92d32f0ad13bad08ca7c1a472cb0885d9f027893"
+		"mqtt-packet": "^10.0.0"
 	},
 	"peerDependencies": {
 		"aedes-persistence-level": "^9.1.2",
