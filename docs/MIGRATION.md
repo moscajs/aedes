@@ -16,6 +16,19 @@ the subscriptions a `SUBSCRIBE` created or changed, and is not published when
 there are none (a replayed `SUBSCRIBE`, or one where every filter was refused).
 Filters denied by `authorizeSubscribe` are no longer stored in the persistence.
 
+## UNSUBSCRIBE handling (GHSA-c2x5-2w4r-hm72)
+
+The release that fixes GHSA-c2x5-2w4r-hm72 changes what an `UNSUBSCRIBE`
+reports. The `unsubscribe` event and `$SYS/<aedes.id>/new/unsubscribes` now
+list only the filters the client actually held and that were removed, once
+each and in request order; neither fires when nothing matched. Before, both
+carried the requested list as sent. The `subscribe` event is unchanged.
+
+For `clean: false` sessions, `persistence.removeSubscriptions` now receives
+only the filters the client holds (or is still subscribing to), deduplicated,
+and is not called when none match. A custom persistence must not rely on
+receiving filters the client never held.
+
 ## From 0.x to 1.x
 
 Version 1.x changes the persistence interface from callback to async/await.

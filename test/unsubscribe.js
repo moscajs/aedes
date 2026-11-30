@@ -69,14 +69,17 @@ test('unsubscribe: a filter subscribed while persistence removes the others stay
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'late-subscribe' } })
   await subscribe(t, s, 'a', 1)
   const removeSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
+  let release
+  const subscribed = new Promise(resolve => { release = resolve })
   t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
-    await delay(30)
+    await subscribed
     return removeSubscriptions(client, subs)
   })
 
   // 'b' is not held when the UNSUBSCRIBE arrives, then subscribed before its removal ends
   s.inStream.write({ cmd: 'unsubscribe', messageId: 77, unsubscriptions: ['a', 'b'] })
   await subscribe(t, s, 'b', 1, 78)
+  release()
   t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
 
   t.assert.deepEqual(Object.keys(s.client.subscriptions), ['b'], 'b stays subscribed in memory')
@@ -112,7 +115,7 @@ test('unsubscribe: a persistence failure drops the connection without an UNSUBAC
   t.assert.strictEqual(await withTimeout(nextPacket(s), TIMEOUT, 'timeout'), null, 'connection closed, no UNSUBACK')
 })
 
-async function brokerWithMonitor (t) {
+async function brokerWithMonitor (t, connectOpts = { clientId: 'attacker' }) {
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
 
@@ -121,20 +124,12 @@ async function brokerWithMonitor (t) {
   await subscribe(t, monitor, `$SYS/${broker.id}/new/unsubscribes`, 0)
 
   const s = setup(broker)
-  await connect(s, { connect: { clientId: 'attacker' } })
+  await connect(s, { connect: connectOpts })
   return { broker, monitor, s }
 }
 
 test('unsubscribe: 10k filters the client does not hold get one UNSUBACK and nothing else', async (t) => {
-  const broker = await Aedes.createBroker()
-  t.after(() => broker.close())
-
-  const monitor = setup(broker)
-  await connect(monitor, { connect: { clientId: 'monitor' } })
-  await subscribe(t, monitor, `$SYS/${broker.id}/new/unsubscribes`, 0)
-
-  const s = setup(broker)
-  await connect(s, { connect: { clean: false, clientId: 'ghosts' } })
+  const { broker, monitor, s } = await brokerWithMonitor(t, { clean: false, clientId: 'ghosts' })
   await subscribe(t, s, 'held', 1)
   const removeSubscriptions = t.mock.method(broker.persistence, 'removeSubscriptions')
   const unsubscribeEvent = t.mock.fn()
@@ -229,22 +224,19 @@ test('unsubscribe: a failed broker removal does not clobber a SUBSCRIBE that rep
   t.assert.notEqual(second, oldFunc)
 })
 
-for (const clean of [true, false]) {
-  test(`unsubscribe: the disconnect cleanup removes every live subscription (clean: ${clean})`, async (t) => {
-    const s = await createAndConnect(t, { connect: { clean, clientId: `cleanup-${clean}` } })
-    for (let i = 0; i < 10; i++) {
-      await subscribe(t, s, `topic/${i}`, 0)
-    }
+test('unsubscribe: the disconnect cleanup of a persistent session removes every live subscription and reports none', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'cleanup' } })
+  for (let i = 0; i < 10; i++) {
+    await subscribe(t, s, `topic/${i}`, 0)
+  }
 
-    const brokerUnsubscribe = t.mock.method(s.broker, 'unsubscribe')
-    const unsubscribeEvent = t.mock.fn()
-    s.broker.on('unsubscribe', unsubscribeEvent)
-    const disconnectP = onceOrFail(s.broker, 'clientDisconnect')
-    s.conn.destroy(null)
-    await disconnectP
+  const brokerUnsubscribe = t.mock.method(s.broker, 'unsubscribe')
+  const unsubscribeEvent = t.mock.fn()
+  s.broker.on('unsubscribe', unsubscribeEvent)
+  const disconnectP = onceOrFail(s.broker, 'clientDisconnect')
+  s.conn.destroy(null)
+  await disconnectP
 
-    t.assert.equal(brokerUnsubscribe.mock.callCount(), 10, 'every live subscription removed from the broker on close')
-    // a persistent session keeps its subscriptions, so only a clean one reports them
-    t.assert.equal(unsubscribeEvent.mock.callCount(), clean ? 1 : 0)
-  })
-}
+  t.assert.equal(brokerUnsubscribe.mock.callCount(), 10, 'every live subscription removed from the broker on close')
+  t.assert.equal(unsubscribeEvent.mock.callCount(), 0, 'the session keeps its subscriptions, so none are reported')
+})

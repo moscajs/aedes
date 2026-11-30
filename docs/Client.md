@@ -138,7 +138,7 @@ Unsubscribe client to the list of topics.
 
 `callback`  will be invoked when the unsubscriptions are completed.
 
-Topics the client is not subscribed to are skipped: they are not sent to persistence and do not appear in the broker's [`unsubscribe`](./Aedes.md#event-unsubscribe) event.
+Topics the client is not subscribed to are skipped and do not appear in the broker's [`unsubscribe`](./Aedes.md#event-unsubscribe) event. A list of topics only updates the live subscriptions, not the persistence; a full `UNSUBSCRIBE` packet with a `messageId` updates both.
 
 ## client.close ([callback])
 
