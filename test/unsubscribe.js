@@ -41,6 +41,7 @@ for (const maxSubscriptions of [1000, 0]) {
   test(`unsubscribe: a persistent session removes a filter whose SUBSCRIBE is still in flight (maxSubscriptions: ${maxSubscriptions})`, async (t) => {
     const s = await createAndConnect(t, { broker: { maxSubscriptions }, connect: { clean: false, clientId: 'in-flight' } })
     const removeSubscriptions = t.mock.method(s.broker.persistence, 'removeSubscriptions')
+    const unsubscribeEvent = onceOrFail(s.broker, 'unsubscribe')
 
     // one read: the UNSUBSCRIBE arrives while the SUBSCRIBE is still being persisted
     s.conn.write(Buffer.concat([
@@ -54,8 +55,37 @@ for (const maxSubscriptions of [1000, 0]) {
     t.assert.deepEqual(Object.keys(s.client.subscriptions), [], 'not subscribed in memory')
     t.assert.deepEqual(await s.broker.persistence.subscriptionsByClient({ id: 'in-flight' }), [], 'not subscribed in persistence')
     t.assert.deepEqual(removeSubscriptions.mock.calls.map(c => c.arguments[1]), [['a']], 'the store gets the repeated filter once')
+    const [unsubscriptions] = await unsubscribeEvent
+    t.assert.deepEqual(unsubscriptions, ['a'], 'the in-flight filter is reported')
   })
 }
+
+test('unsubscribe: a SUBSCRIBE sent after the UNSUBSCRIBE survives a slow store removal', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'later' } })
+  const realRemoveSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
+  let release
+  const resubscribed = new Promise(resolve => { release = resolve })
+  t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
+    await realRemoveSubscriptions(client, subs)
+    await resubscribed
+  })
+
+  // 'b' is in flight when the UNSUBSCRIBE arrives; the store removal is held open
+  s.conn.write(Buffer.concat([
+    mqtt.generate({ cmd: 'subscribe', messageId: 83, subscriptions: [{ topic: 'b', qos: 1 }] }),
+    mqtt.generate({ cmd: 'unsubscribe', messageId: 84, unsubscriptions: ['b'] })
+  ]))
+  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'suback')
+  // a newer SUBSCRIBE of 'b', acknowledged before the removal ends, must win
+  await subscribe(t, s, 'b', 1, 85)
+  release()
+  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+  await delay(50)
+
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['b'], 'still subscribed in memory')
+  const stored = await s.broker.persistence.subscriptionsByClient({ id: 'later' })
+  t.assert.deepEqual(stored.map(sub => sub.topic), ['b'], 'and in persistence')
+})
 
 test('unsubscribe: a held filter re-subscribed in flight is reported once', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'refresh' } })

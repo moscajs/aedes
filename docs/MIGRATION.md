@@ -30,15 +30,19 @@ and a stored filter denied when a session is restored is removed from it.
 
 The release that fixes GHSA-c2x5-2w4r-hm72 changes what an `UNSUBSCRIBE`
 reports. The `unsubscribe` event and `$SYS/<aedes.id>/new/unsubscribes` now
-list only the filters the client actually held and that were removed, once
-each; neither fires when nothing matched. Before, both
-carried the requested list as sent. The same applies to server-side
-`client.unsubscribe()`. The `subscribe` event is unchanged.
+list only the filters that were removed, once each: those the client held,
+then, on a `clean: false` session, those whose `SUBSCRIBE` was still in flight.
+Neither fires when nothing matched. Before, both carried the requested list as
+sent. The same applies to server-side `client.unsubscribe()`. The `subscribe`
+event is unchanged.
 
 For `clean: false` sessions, `persistence.removeSubscriptions` now receives
-only the filters the client holds (or is still subscribing to), deduplicated,
-and is not called when none match. A custom persistence must not rely on
-receiving filters the client never held.
+only those same filters, deduplicated, and is not called when none match. A
+custom persistence must not rely on receiving filters the client does not
+hold. As a consequence, a stored filter that is not live, for example one left
+by a server-side `client.unsubscribe()` without a `messageId`, is no longer
+removed by the client's own `UNSUBSCRIBE`; remove it with
+`persistence.removeSubscriptions` or a clean session.
 
 ## From 0.x to 1.x
 
