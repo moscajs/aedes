@@ -130,20 +130,41 @@ test('unsubscribe: a persistent session sends persistence only the filters it ho
   t.assert.deepEqual(restored, [], 'held filters are gone from persistence')
 })
 
-test('unsubscribe: a persistent session removes a filter whose SUBSCRIBE is still in flight', async (t) => {
-  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'in-flight' } })
+for (const maxSubscriptions of [1000, 0]) {
+  test(`unsubscribe: a persistent session removes a filter whose SUBSCRIBE is still in flight (maxSubscriptions: ${maxSubscriptions})`, async (t) => {
+    const s = await createAndConnect(t, { broker: { maxSubscriptions }, connect: { clean: false, clientId: 'in-flight' } })
 
-  // one read: the UNSUBSCRIBE arrives while the SUBSCRIBE is still being persisted
-  s.conn.write(Buffer.concat([
-    mqtt.generate({ cmd: 'subscribe', messageId: 72, subscriptions: [{ topic: 'a', qos: 1 }] }),
-    mqtt.generate({ cmd: 'unsubscribe', messageId: 73, unsubscriptions: ['a'] })
-  ]))
-  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'suback')
+    // one read: the UNSUBSCRIBE arrives while the SUBSCRIBE is still being persisted
+    s.conn.write(Buffer.concat([
+      mqtt.generate({ cmd: 'subscribe', messageId: 72, subscriptions: [{ topic: 'a', qos: 1 }] }),
+      mqtt.generate({ cmd: 'unsubscribe', messageId: 73, unsubscriptions: ['a'] })
+    ]))
+    t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'suback')
+    t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+    await delay(50)
+
+    t.assert.deepEqual(Object.keys(s.client.subscriptions), [], 'not subscribed in memory')
+    t.assert.deepEqual(await s.broker.persistence.subscriptionsByClient({ id: 'in-flight' }), [], 'not subscribed in persistence')
+  })
+}
+
+test('unsubscribe: a filter subscribed while persistence removes the others stays subscribed', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'late-subscribe' } })
+  await subscribe(t, s, 'a', 1)
+  const removeSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
+  t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
+    await delay(30)
+    return removeSubscriptions(client, subs)
+  })
+
+  // 'b' is not held when the UNSUBSCRIBE arrives, then subscribed before its removal ends
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 77, unsubscriptions: ['a', 'b'] })
+  await subscribe(t, s, 'b', 1, 78)
   t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
-  await delay(50)
 
-  t.assert.deepEqual(Object.keys(s.client.subscriptions), [], 'not subscribed in memory')
-  t.assert.deepEqual(await s.broker.persistence.subscriptionsByClient({ id: 'in-flight' }), [], 'not subscribed in persistence')
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['b'], 'b stays subscribed in memory')
+  const stored = await s.broker.persistence.subscriptionsByClient({ id: 'late-subscribe' })
+  t.assert.deepEqual(stored.map(sub => sub.topic), ['b'], 'and in persistence')
 })
 
 test('unsubscribe: a removed filter frees its maxSubscriptions slot at once', async (t) => {
