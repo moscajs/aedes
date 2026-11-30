@@ -138,7 +138,7 @@ Unsubscribe client to the list of topics.
 
 `callback`  will be invoked when the unsubscriptions are completed.
 
-Without a `messageId`, only the live subscription is removed: on a `clean: false` session the stored filter stays, frees no persistence space, and comes back when the session is restored (session restore is not capped by `maxSubscriptions`). Pass a full `UNSUBSCRIBE` with a `messageId` (which also sends the client an `UNSUBACK`) to remove it from the store too.
+Without a `messageId`, only the live subscription is removed: on a `clean: false` session the stored filter stays, frees no persistence space, and comes back when the session is restored (session restore is not capped by `maxSubscriptions`). To remove it from the store too, also call `await broker.persistence.removeSubscriptions(client, topics)`. Do not pass a `messageId` for this: it makes the broker send the client an `UNSUBACK` for an `UNSUBSCRIBE` it never sent, whose id may collide with one of its own.
 
 ## client.close ([callback])
 

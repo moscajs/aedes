@@ -520,9 +520,8 @@ test('maxSubscriptions: a SUBSCRIBE pipelined behind an UNSUBSCRIBE at the cap g
 
 // The claimed filter is unrouted at once: nothing is delivered for it while
 // its store removal is pending, so no message can skip the granted-QoS lookup.
-test('maxSubscriptions: nothing is delivered for a filter whose UNSUBSCRIBE is pending', async (t) => {
+test('UNSUBSCRIBE: nothing is delivered for a filter whose removal is pending', async (t) => {
   const s = await createAndConnect(t, {
-    broker: { maxSubscriptions: 2 },
     connect: { clean: false }
   })
   await subscribeMultiple(t, s, [{ topic: 'q', qos: 1 }], [1])
@@ -540,9 +539,8 @@ test('maxSubscriptions: nothing is delivered for a filter whose UNSUBSCRIBE is p
 
 // A failed store removal closes the client and leaves no listener behind,
 // even when the client closed while the removal was pending.
-test('maxSubscriptions: a failed UNSUBSCRIBE store write leaves no listener behind', async (t) => {
+test('UNSUBSCRIBE: a failed store write leaves no listener behind', async (t) => {
   const s = await createAndConnect(t, {
-    broker: { maxSubscriptions: 2 },
     connect: { clean: false }
   })
   await subscribeMultiple(t, s, [{ topic: 'r', qos: 0 }], [0])
@@ -562,8 +560,8 @@ test('maxSubscriptions: a failed UNSUBSCRIBE store write leaves no listener behi
 })
 
 // A failed unroute is a client error.
-test('maxSubscriptions: a failed unroute is reported as a client error', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
+test('UNSUBSCRIBE: a failed unroute is reported as a client error', async (t) => {
+  const s = await createAndConnect(t)
   await subscribeMultiple(t, s, [{ topic: 'u', qos: 0 }], [0])
   s.broker.unsubscribe = (topic, func, cb) => cb(new Error('mq down'))
 
@@ -573,4 +571,21 @@ test('maxSubscriptions: a failed unroute is reported as a client error', async (
   const first = await Promise.race([clientError.then(([, err]) => err), nextPacket(s)])
   t.assert.ok(first instanceof Error, 'clientError, not an UNSUBACK')
   t.assert.equal(first.message, 'mq down')
+})
+
+// A store failure on a connected client is one client error and no UNSUBACK.
+test('UNSUBSCRIBE: a failed store write is one client error and no UNSUBACK', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false } })
+  await subscribeMultiple(t, s, [{ topic: 'f', qos: 0 }], [0])
+  s.broker.persistence.removeSubscriptions = async () => { throw new Error('store down') }
+  const errors = []
+  s.broker.on('clientError', (client, err) => errors.push(err.message))
+
+  const gone = once(s.broker, 'clientDisconnect')
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: ['f'] })
+  const next = await nextPacket(s)
+  t.assert.equal(next, null, 'no UNSUBACK')
+  await gone
+  await immediate()
+  t.assert.deepEqual(errors, ['store down'])
 })
