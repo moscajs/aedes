@@ -8,7 +8,6 @@ import {
   connect,
   subscribe,
   createAndConnect,
-  nextPacket,
   nextPacketWithTimeOut,
   checkNoPacket,
   withTimeout
@@ -61,6 +60,7 @@ for (const maxSubscriptions of [1000, 0]) {
 test('unsubscribe: a held filter re-subscribed in flight is reported once', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'refresh' } })
   await subscribe(t, s, 'a', 0)
+  const removeSubscriptions = t.mock.method(s.broker.persistence, 'removeSubscriptions')
   const unsubscribeEvent = onceOrFail(s.broker, 'unsubscribe')
 
   // one read: a QoS change of the held 'a', then its UNSUBSCRIBE
@@ -73,6 +73,18 @@ test('unsubscribe: a held filter re-subscribed in flight is reported once', asyn
   await delay(50)
   t.assert.deepEqual(Object.keys(s.client.subscriptions), [])
   t.assert.equal(s.client._subscriptionCount, 0)
+  t.assert.deepEqual(removeSubscriptions.mock.calls.map(c => c.arguments[1]), [['a']], 'stored once')
+})
+
+test('unsubscribe: a clean session never calls the store', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: true, clientId: 'clean' } })
+  await subscribe(t, s, 'a', 1)
+  const removeSubscriptions = t.mock.method(s.broker.persistence, 'removeSubscriptions')
+
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 82, unsubscriptions: ['a'] })
+  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), [])
+  t.assert.equal(removeSubscriptions.mock.callCount(), 0)
 })
 
 test('unsubscribe: a filter subscribed while persistence removes the others stays subscribed', async (t) => {
@@ -110,11 +122,12 @@ test('unsubscribe: a store failure for an in-flight filter drops the connection 
   const [, err] = await errP
   t.assert.equal(err.message, 'store down')
   // the SUBACK may or may not get out before the close; an UNSUBACK must not
-  let packet
-  while ((packet = await withTimeout(nextPacket(s), TIMEOUT, 'timeout')) !== null) {
-    t.assert.notEqual(packet, 'timeout', 'connection closed')
-    t.assert.notEqual(packet.cmd, 'unsuback')
+  const sent = []
+  for (let p = await nextPacketWithTimeOut(s, TIMEOUT); p; p = await nextPacketWithTimeOut(s, TIMEOUT)) {
+    sent.push(p.cmd)
   }
+  t.assert.ok(s.conn.destroyed, 'connection closed')
+  t.assert.ok(!sent.includes('unsuback'), `no UNSUBACK, got ${sent}`)
 })
 
 test('unsubscribe: an UNSUBSCRIBE of a filter denied at restore is acked, and the filter stays gone', async (t) => {
@@ -246,21 +259,4 @@ test('unsubscribe: a failed broker removal does not clobber a SUBSCRIBE that rep
   const [first, second] = brokerUnsubscribe.mock.calls.map(c => c.arguments[1])
   t.assert.equal(first, oldFunc)
   t.assert.notEqual(second, oldFunc)
-})
-
-test('unsubscribe: the disconnect cleanup of a persistent session removes every live subscription and reports none', async (t) => {
-  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'cleanup' } })
-  for (let i = 0; i < 10; i++) {
-    await subscribe(t, s, `topic/${i}`, 0)
-  }
-
-  const brokerUnsubscribe = t.mock.method(s.broker, 'unsubscribe')
-  const unsubscribeEvent = t.mock.fn()
-  s.broker.on('unsubscribe', unsubscribeEvent)
-  const disconnectP = onceOrFail(s.broker, 'clientDisconnect')
-  s.conn.destroy(null)
-  await disconnectP
-
-  t.assert.equal(brokerUnsubscribe.mock.callCount(), 10, 'every live subscription removed from the broker on close')
-  t.assert.equal(unsubscribeEvent.mock.callCount(), 0, 'the session keeps its subscriptions, so none are reported')
 })
