@@ -1,5 +1,26 @@
 # Migration
 
+## Subscription cap (GHSA-7rcr-g932-x8pv)
+
+The release that fixes GHSA-7rcr-g932-x8pv adds the `maxSubscriptions` option,
+on by default at `1000`:
+
+- A `SUBSCRIBE` carrying more than `maxSubscriptions` distinct topic filters disconnects
+  the client with a `clientError`. mqtt.js resends all of a client's filters in
+  one packet on reconnect (`resubscribe`), so a client holding more than 1000
+  filters falls into a reconnect loop: raise the option for it.
+- Filters past a client's running total get the `SUBACK` failure code `0x80`
+  (`128`), the same code an `authorizeSubscribe` denial produces.
+- The same limit caps the filters in one `UNSUBSCRIBE` packet.
+- `maxSubscriptions: 0` turns all of this off. Any value that is not a
+  non-negative integer, such as `Infinity` or a string read from an
+  environment variable (`'5000'`), falls back to `1000`.
+
+Independently of the option, `$SYS/<aedes.id>/new/subscribes` now lists only
+the subscriptions a `SUBSCRIBE` created or changed, and is not published when
+there are none (a replayed `SUBSCRIBE`, or one where every filter was refused).
+Filters denied by `authorizeSubscribe` are no longer stored in the persistence.
+
 ## From 0.x to 1.x
 
 Version 1.x changes the persistence interface from callback to async/await.

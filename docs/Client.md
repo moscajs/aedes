@@ -120,6 +120,8 @@ Subscribe client to the list of topics.
 
 `callback`  will be invoked when the subscription is completed.
 
+These subscriptions count against the broker's [`maxSubscriptions`](./Aedes.md#new-aedesoptions) cap like the client's own: more filters than the cap in one call yields a `maxSubscriptions exceeded` error (the client stays connected), and filters past the client's running total are refused with `qos` `128` in the `subscribe` event while `callback` is called with no error.
+
 ## client.unsubscribe (unsubscriptions, [callback])
 
 - `unsubscriptions` `<object>`

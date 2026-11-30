@@ -38,6 +38,11 @@ const defaultOptions = {
 }
 const version = pkg.version
 
+// a bad value falls back to the default: only an explicit 0 disables the bound
+function boundOption (value, fallback) {
+  return Number.isInteger(value) && value >= 0 ? value : fallback
+}
+
 // Hard ceiling for maxTopicLevels: the bundled mqemitter and aedes-persistence
 // build qlobber with its default max_words of 100 and aedes cannot raise it, so
 // a larger value would pass our guard yet still throw `too many words` in the
@@ -56,15 +61,8 @@ export class Aedes extends EventEmitter {
     // internal track for last brokerCounter
     this.counter = 0
     this.queueLimit = opts.queueLimit
-    // clamp: a negative/NaN value must not silently disable the bound. Only an
-    // explicit 0 opts out.
-    this.maxInflightInbound = Number.isInteger(opts.maxInflightInbound) && opts.maxInflightInbound >= 0
-      ? opts.maxInflightInbound
-      : defaultOptions.maxInflightInbound
-    // a bad value falls back to the default: only an explicit 0 disables the bound
-    this.maxSubscriptions = Number.isInteger(opts.maxSubscriptions) && opts.maxSubscriptions >= 0
-      ? opts.maxSubscriptions
-      : defaultOptions.maxSubscriptions
+    this.maxInflightInbound = boundOption(opts.maxInflightInbound, defaultOptions.maxInflightInbound)
+    this.maxSubscriptions = boundOption(opts.maxSubscriptions, defaultOptions.maxSubscriptions)
     this.connectTimeout = opts.connectTimeout
     this.keepaliveLimit = opts.keepaliveLimit
     this.maxClientsIdLength = opts.maxClientsIdLength
