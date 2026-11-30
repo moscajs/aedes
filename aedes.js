@@ -39,7 +39,7 @@ const defaultOptions = {
 const version = pkg.version
 
 // a bad value falls back to the default: only an explicit 0 disables the bound
-function boundOption (value, fallback) {
+function nonNegativeIntOr (value, fallback) {
   return Number.isInteger(value) && value >= 0 ? value : fallback
 }
 
@@ -61,8 +61,8 @@ export class Aedes extends EventEmitter {
     // internal track for last brokerCounter
     this.counter = 0
     this.queueLimit = opts.queueLimit
-    this.maxInflightInbound = boundOption(opts.maxInflightInbound, defaultOptions.maxInflightInbound)
-    this.maxSubscriptions = boundOption(opts.maxSubscriptions, defaultOptions.maxSubscriptions)
+    this.maxInflightInbound = nonNegativeIntOr(opts.maxInflightInbound, defaultOptions.maxInflightInbound)
+    this.maxSubscriptions = nonNegativeIntOr(opts.maxSubscriptions, defaultOptions.maxSubscriptions)
     this.connectTimeout = opts.connectTimeout
     this.keepaliveLimit = opts.keepaliveLimit
     this.maxClientsIdLength = opts.maxClientsIdLength

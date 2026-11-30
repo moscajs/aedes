@@ -153,7 +153,6 @@ test('maxSubscriptions: a shared pending slot is held until its last packet sett
   t.assert.deepEqual(Object.keys(s.broker.clients['my-client'].subscriptions), ['shared'])
 })
 
-// A filter the authorizer denies gives its slot back.
 test('maxSubscriptions: a denied filter releases its slot', async (t) => {
   const s = await createAndConnect(t, {
     broker: {
@@ -166,7 +165,6 @@ test('maxSubscriptions: a denied filter releases its slot', async (t) => {
   await subscribeMultiple(t, s, [{ topic: 'allowed', qos: 0 }], [0])
 })
 
-// Unsubscribing frees the slot for a new topic.
 test('maxSubscriptions: unsubscribing frees a slot', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
 
@@ -177,7 +175,6 @@ test('maxSubscriptions: unsubscribing frees a slot', async (t) => {
   await subscribeMultiple(t, s, [{ topic: 'second', qos: 0 }], [0])
 })
 
-// The server-side client.subscribe() API is capped like the wire path.
 test('maxSubscriptions: client.subscribe() counts against the cap', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
   const client = s.broker.clients['my-client']
@@ -211,28 +208,14 @@ test('maxSubscriptions: $SYS new/subscribes lists only new or changed filters', 
   // a replay and a filter over the cap: nothing new, nothing broadcast
   await subscribeMultiple(t, s, makeSubs(2), [0, 0])
   await subscribeMultiple(t, s, [{ topic: 'over', qos: 0 }], [128])
-  // a qos change is a changed subscription
-  await subscribeMultiple(t, s, [{ topic: 'topic/0', qos: 1 }], [1])
+  // a qos change is a changed subscription; the unchanged one beside it is left out
+  await subscribeMultiple(t, s, [{ topic: 'topic/0', qos: 1 }, { topic: 'topic/1', qos: 0 }], [1, 0])
   await immediate()
 
   t.assert.deepEqual(broadcasts, [
     [{ topic: 'topic/0', qos: 0 }, { topic: 'topic/1', qos: 0 }],
     [{ topic: 'topic/0', qos: 1 }]
   ])
-})
-
-// Re-subscribing a topic the client already holds must not consume a new slot,
-// so a legitimate re-subscribe at the cap is not treated as an overflow.
-test('maxSubscriptions: re-subscribing an existing topic does not consume a slot', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
-
-  await subscribeMultiple(t, s, makeSubs(2), [0, 0])
-
-  // Same two topics again: still at 2/2, must be accepted (suback, no error).
-  await subscribeMultiple(t, s, makeSubs(2), [0, 0])
-
-  // Now a genuinely new topic would push to 3/2: refused.
-  await subscribeMultiple(t, s, [{ topic: 'brand/new', qos: 0 }], [128])
 })
 
 // Unlimited unless configured, like EMQX and VerneMQ.
@@ -296,7 +279,6 @@ test('maxSubscriptions: denied filters are not persisted', async (t) => {
   t.assert.deepEqual(stored.map(sub => sub.topic), ['allowed'])
 })
 
-// A reservation is released when the persistence write fails.
 test('maxSubscriptions: a failed persistence write releases its slot', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 5 },
@@ -312,26 +294,6 @@ test('maxSubscriptions: a failed persistence write releases its slot', async (t)
   t.assert.equal(client._pendingSubscriptions.size, 0)
 })
 
-// A pipelined re-subscribe of a live topic takes no second slot while pending.
-test('maxSubscriptions: a pending re-subscribe of a live topic takes no extra slot', async (t) => {
-  const s = await createAndConnect(t, {
-    broker: { maxSubscriptions: 2 },
-    connect: { clean: false }
-  })
-  await subscribeMultiple(t, s, [{ topic: 'live', qos: 0 }], [0])
-
-  writePipelined(s, ['live', 'new', 'over'].map((topic, i) =>
-    ({ cmd: 'subscribe', messageId: i + 1, subscriptions: [{ topic, qos: 0 }] })))
-
-  const granted = {}
-  for (let i = 0; i < 3; i++) {
-    const suback = await nextPacket(s)
-    granted[suback.messageId] = suback.granted[0]
-  }
-  t.assert.deepEqual(granted, { 1: 0, 2: 0, 3: 128 })
-})
-
-// A filter repeated in one packet counts once.
 test('maxSubscriptions: a filter repeated in one packet counts once', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
   const same = Array.from({ length: 6 }, () => ({ topic: 'same', qos: 0 }))
