@@ -11,10 +11,20 @@ gets the `SUBACK` failure code `0x80` (`128`), the same code an
 that are not a non-negative integer, such as `Infinity` or a string read from
 an environment variable (`'5000'`), also mean unlimited.
 
+To size it, take the largest number of distinct filters a legitimate client
+holds (including what mqtt.js re-sends on reconnect) and leave some headroom.
+Session restore is not capped: a `clean: false` session stored with more
+filters than a newly set cap is restored whole, keeps working, and gets `0x80`
+for every new filter until it drops below the cap.
+
 Independently of the option, `$SYS/<aedes.id>/new/subscribes` now lists only
 the subscriptions a `SUBSCRIBE` created or changed, and is not published when
 there are none (a replayed `SUBSCRIBE`, or one where every filter was refused).
-Filters denied by `authorizeSubscribe` are no longer stored in the persistence.
+
+## Denied subscriptions are not stored (GHSA-mc7q-4fqm-xcc7)
+
+Filters denied by `authorizeSubscribe` are no longer stored in the persistence,
+and a stored filter denied when a session is restored is removed from it.
 
 ## From 0.x to 1.x
 
