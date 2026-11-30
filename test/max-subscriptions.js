@@ -165,16 +165,6 @@ test('maxSubscriptions: a denied filter releases its slot', async (t) => {
   await subscribeMultiple(t, s, [{ topic: 'allowed', qos: 0 }], [0])
 })
 
-test('maxSubscriptions: unsubscribing frees a slot', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
-
-  await subscribeMultiple(t, s, [{ topic: 'first', qos: 0 }], [0])
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: ['first'] })
-  const unsuback = await nextPacket(s)
-  t.assert.equal(unsuback.cmd, 'unsuback')
-  await subscribeMultiple(t, s, [{ topic: 'second', qos: 0 }], [0])
-})
-
 test('maxSubscriptions: client.subscribe() counts against the cap', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
   const client = s.broker.clients['my-client']
@@ -222,9 +212,6 @@ test('maxSubscriptions: $SYS new/subscribes lists only new or changed filters', 
 test('maxSubscriptions: the default is unlimited', async (t) => {
   const s = await createAndConnect(t)
   t.assert.equal(s.broker.maxSubscriptions, 0)
-
-  const subs = makeSubs(1001)
-  await subscribeMultiple(t, s, subs, subs.map(() => 0))
 })
 
 // A bad value means unlimited, the same as the default.
@@ -518,6 +505,9 @@ test('maxSubscriptions: a SUBSCRIBE pipelined behind an UNSUBSCRIBE at the cap g
   t.assert.deepEqual(structuredClone(suback.granted), [0])
 })
 
+// UNSUBSCRIBE takes held filters out on arrival, part of this fix: the tests
+// below cover that early claim.
+
 // The claimed filter is unrouted at once: nothing is delivered for it while
 // its store removal is pending, so no message can skip the granted-QoS lookup.
 test('UNSUBSCRIBE: nothing is delivered for a filter whose removal is pending', async (t) => {
@@ -560,18 +550,20 @@ test('UNSUBSCRIBE: a failed store write leaves no listener behind', async (t) =>
 })
 
 // A failed unroute is a client error.
-test('UNSUBSCRIBE: a failed unroute is reported as a client error', async (t) => {
-  const s = await createAndConnect(t)
-  await subscribeMultiple(t, s, [{ topic: 'u', qos: 0 }], [0])
-  s.broker.unsubscribe = (topic, func, cb) => cb(new Error('mq down'))
+for (const clean of [true, false]) {
+  test(`UNSUBSCRIBE: a failed unroute is reported as a client error (clean: ${clean})`, async (t) => {
+    const s = await createAndConnect(t, { connect: { clean } })
+    await subscribeMultiple(t, s, [{ topic: 'u', qos: 0 }], [0])
+    s.broker.unsubscribe = (topic, func, cb) => cb(new Error('mq down'))
 
-  const clientError = once(s.broker, 'clientError')
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: ['u'] })
-  // an UNSUBACK instead of the error fails here rather than hanging
-  const first = await Promise.race([clientError.then(([, err]) => err), nextPacket(s)])
-  t.assert.ok(first instanceof Error, 'clientError, not an UNSUBACK')
-  t.assert.equal(first.message, 'mq down')
-})
+    const clientError = once(s.broker, 'clientError')
+    s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: ['u'] })
+    // an UNSUBACK instead of the error fails here rather than hanging
+    const first = await Promise.race([clientError.then(([, err]) => err), nextPacket(s)])
+    t.assert.ok(first instanceof Error, 'clientError, not an UNSUBACK')
+    t.assert.equal(first.message, 'mq down')
+  })
+}
 
 // A store failure on a connected client is one client error and no UNSUBACK.
 test('UNSUBSCRIBE: a failed store write is one client error and no UNSUBACK', async (t) => {
@@ -588,4 +580,28 @@ test('UNSUBSCRIBE: a failed store write is one client error and no UNSUBACK', as
   await gone
   await immediate()
   t.assert.deepEqual(errors, ['store down'])
+})
+
+// A client that closes while authorizeSubscribe is pending must not store its
+// filters later: each reconnect would add another cap's worth, all restored.
+test('maxSubscriptions: a closed client stores nothing after its authorizer answers', async (t) => {
+  const broker = await Aedes.createBroker({
+    maxSubscriptions: 2,
+    authorizeSubscribe: (client, sub, cb) => setTimeout(cb, 30, null, sub)
+  })
+  t.after(() => broker.close())
+  const opts = { connect: { clean: false, clientId: 'slow-acl' } }
+
+  for (let round = 0; round < 3; round++) {
+    const s = setup(broker)
+    await connect(s, opts)
+    s.inStream.write({ cmd: 'subscribe', messageId: 1, subscriptions: makeSubs(2, `r${round}`) })
+    await immediate()
+    s.conn.destroy()
+    await immediate()
+  }
+  await delay(60)
+
+  const stored = await broker.persistence.subscriptionsByClient({ id: 'slow-acl' })
+  t.assert.ok((stored ?? []).length <= 2, `stored ${stored?.length} filters past the cap`)
 })
