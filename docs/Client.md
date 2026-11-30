@@ -138,6 +138,8 @@ Unsubscribe client to the list of topics.
 
 `callback`  will be invoked when the unsubscriptions are completed.
 
+Without a `messageId`, only the live subscription is removed: on a `clean: false` session the stored filter stays, frees no persistence space, and comes back when the session is restored (session restore is not capped by `maxSubscriptions`). Pass a full `UNSUBSCRIBE` with a `messageId` (which also sends the client an `UNSUBACK`) to remove it from the store too.
+
 ## client.close ([callback])
 
 Disconnect client

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import { once } from 'node:events'
-import { setImmediate as immediate } from 'node:timers/promises'
+import { setImmediate as immediate, setTimeout as delay } from 'node:timers/promises'
 import mqtt from 'mqtt-packet'
 import { Aedes } from '../aedes.js'
 import { connect, createAndConnect, nextPacket, setup, subscribeMultiple } from './helper.js'
@@ -8,14 +8,6 @@ import { connect, createAndConnect, nextPacket, setup, subscribeMultiple } from 
 // one socket write, so the broker handles the packets in a single parser batch
 function writePipelined (s, packets) {
   s.conn.write(Buffer.concat(packets.map(packet => mqtt.generate(packet))))
-}
-
-// clientError is followed synchronously by close(), which removes every filter:
-// snapshot the client state inside the listener
-function onClientError (s, snapshot) {
-  return new Promise(resolve => {
-    s.broker.once('clientError', (client, err) => resolve({ err, ...snapshot(client) }))
-  })
 }
 
 function makeSubs (count, prefix = 'topic') {
@@ -483,10 +475,8 @@ test('maxSubscriptions: a filter denied on restore takes no slot', async (t) => 
   await subscribeMultiple(t, second, [{ topic: 'new', qos: 0 }], [0])
 })
 
-// UNSUBSCRIBE takes the filter out before its store write settles, so a
-// SUBSCRIBE of the same held filter pipelined behind it is stored, live and
-// counted; before, it was stored but neither live nor counted, and the
-// uncapped restore brought every such filter back.
+// A SUBSCRIBE of a held filter pipelined behind its UNSUBSCRIBE must end up
+// stored, live and counted: stored-only filters return uncapped on restore.
 test('maxSubscriptions: UNSUBSCRIBE then SUBSCRIBE of a held filter keeps store, live and count in step', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 2 },
@@ -528,69 +518,59 @@ test('maxSubscriptions: a SUBSCRIBE pipelined behind an UNSUBSCRIBE at the cap g
   t.assert.deepEqual(structuredClone(suback.granted), [0])
 })
 
-// A failed store removal gives the filter back to the client.
-test('maxSubscriptions: a failed UNSUBSCRIBE store write gives the filter back', async (t) => {
+// The claimed filter is unrouted at once: nothing is delivered for it while
+// its store removal is pending, so no message can skip the granted-QoS lookup.
+test('maxSubscriptions: nothing is delivered for a filter whose UNSUBSCRIBE is pending', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 2 },
     connect: { clean: false }
   })
-  await subscribeMultiple(t, s, [{ topic: 'kept', qos: 0 }], [0])
-  s.broker.persistence.removeSubscriptions = async () => { throw new Error('store down') }
+  await subscribeMultiple(t, s, [{ topic: 'q', qos: 1 }], [1])
+  const remove = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
+  s.broker.persistence.removeSubscriptions = (...args) => delay(50).then(() => remove(...args))
 
-  const failed = onClientError(s, client => ({ kept: !!client.subscriptions.kept, count: client._subscriptionCount }))
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: ['kept'] })
-  const { err, kept, count } = await failed
-  t.assert.equal(err.message, 'store down')
-  t.assert.ok(kept, 'entry restored')
-  t.assert.equal(count, 1)
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: ['q'] })
+  await immediate()
+  await immediate()
+  s.broker.publish({ cmd: 'publish', topic: 'q', payload: 'late', qos: 2, retain: false })
+
+  const first = await nextPacket(s)
+  t.assert.equal(first.cmd, 'unsuback', 'no PUBLISH for the unsubscribed filter')
 })
 
-// If a pipelined SUBSCRIBE replaced the filter meanwhile, the failed removal
-// unroutes the old listener instead of putting it back.
-test('maxSubscriptions: a failed UNSUBSCRIBE store write leaves a replacing SUBSCRIBE alone', async (t) => {
+// A failed store removal closes the client and leaves no listener behind,
+// even when the client closed while the removal was pending.
+test('maxSubscriptions: a failed UNSUBSCRIBE store write leaves no listener behind', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 2 },
     connect: { clean: false }
   })
   await subscribeMultiple(t, s, [{ topic: 'r', qos: 0 }], [0])
-  const oldFunc = s.broker.clients['my-client'].subscriptions.r.func
-  const unrouted = []
-  const unsubscribe = s.broker.unsubscribe.bind(s.broker)
-  s.broker.unsubscribe = (topic, func, cb) => {
-    unrouted.push(func)
-    unsubscribe(topic, func, cb)
-  }
   let fail
-  const failing = new Promise((resolve, reject) => { fail = () => reject(new Error('store down')) })
-  s.broker.persistence.removeSubscriptions = () => failing
+  s.broker.persistence.removeSubscriptions = () => new Promise((resolve, reject) => { fail = reject })
 
-  const failed = onClientError(s, client => ({
-    qos: client.subscriptions.r?.qos,
-    count: client._subscriptionCount,
-    oldUnrouted: unrouted.includes(oldFunc)
-  }))
-  writePipelined(s, [
-    { cmd: 'unsubscribe', messageId: 1, unsubscriptions: ['r'] },
-    { cmd: 'subscribe', messageId: 2, subscriptions: [{ topic: 'r', qos: 1 }] }
-  ])
-  const suback = await nextPacket(s)
-  t.assert.equal(suback.cmd, 'suback')
-  fail()
-  const { qos, count, oldUnrouted } = await failed
-  t.assert.equal(qos, 1, 'the replacing SUBSCRIBE stays')
-  t.assert.equal(count, 1)
-  t.assert.ok(oldUnrouted, 'old listener unrouted')
+  const gone = once(s.broker, 'clientDisconnect')
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: ['r'] })
+  await immediate()
+  s.conn.destroy()
+  await gone
+  fail(new Error('store down'))
+  await immediate()
+  await immediate()
+  // mqemitter has no public listener count
+  t.assert.equal(s.broker.mq._matcher.match('r').length, 0)
 })
 
-// A failed unroute puts the filter back.
-test('maxSubscriptions: a failed unroute gives the filter back', async (t) => {
+// A failed unroute is a client error.
+test('maxSubscriptions: a failed unroute is reported as a client error', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 2 } })
   await subscribeMultiple(t, s, [{ topic: 'u', qos: 0 }], [0])
   s.broker.unsubscribe = (topic, func, cb) => cb(new Error('mq down'))
 
-  const failed = onClientError(s, client => ({ kept: !!client.subscriptions.u, count: client._subscriptionCount }))
+  const clientError = once(s.broker, 'clientError')
   s.inStream.write({ cmd: 'unsubscribe', messageId: 30, unsubscriptions: ['u'] })
-  const { kept, count } = await failed
-  t.assert.ok(kept, 'entry restored')
-  t.assert.equal(count, 1)
+  // an UNSUBACK instead of the error fails here rather than hanging
+  const first = await Promise.race([clientError.then(([, err]) => err), nextPacket(s)])
+  t.assert.ok(first instanceof Error, 'clientError, not an UNSUBACK')
+  t.assert.equal(first.message, 'mq down')
 })
