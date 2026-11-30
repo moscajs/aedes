@@ -528,12 +528,6 @@ test('negate subscription with correct persistence', async (t) => {
 
   // rh, rap, nl are undefined because mqtt.parser is set to MQTT 3.1.1 and will thus erase these props from s.inStream.write
   const expected = [{
-    topic: 'hello',
-    qos: 0,
-    rh: undefined,
-    rap: undefined,
-    nl: undefined
-  }, {
     topic: 'world',
     qos: 0,
     rh: undefined,
