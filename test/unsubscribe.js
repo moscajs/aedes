@@ -1,6 +1,5 @@
 import { test } from 'node:test'
 import { once } from 'node:events'
-import { inspect } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import mqtt from 'mqtt-packet'
 import { Aedes } from '../aedes.js'
@@ -15,8 +14,8 @@ import {
   withTimeout
 } from './helper.js'
 
-// Regression tests for GHSA-c2x5-2w4r-hm72: an unbounded UNSUBSCRIBE topic-filter
-// count with $SYS broadcast amplification.
+// Regression tests for GHSA-c2x5-2w4r-hm72: an UNSUBSCRIBE of many filters the
+// client does not hold must cost no persistence call and no $SYS broadcast.
 
 // Fail fast instead of hanging to the suite timeout when an awaited event never fires.
 const TIMEOUT = 2000
@@ -29,88 +28,6 @@ async function onceOrFail (emitter, event) {
 function ghostTopics (n) {
   return Array.from({ length: n }, (_, i) => `ghost/${i}`)
 }
-
-async function expectDropped (t, s, unsubscriptions, limit) {
-  const errP = onceOrFail(s.broker, 'clientError')
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 40, unsubscriptions })
-
-  const [, err] = await errP
-  t.assert.equal(err.message, `maxSubscriptions exceeded: ${limit} topic filters in a single UNSUBSCRIBE`)
-  t.assert.strictEqual(await withTimeout(nextPacket(s), TIMEOUT, 'timeout'), null, 'connection closed, no UNSUBACK')
-}
-
-async function expectUnsuback (t, s, count) {
-  s.inStream.write({ cmd: 'unsubscribe', messageId: 41, unsubscriptions: ghostTopics(count) })
-
-  const packet = await nextPacketWithTimeOut(s, TIMEOUT)
-  t.assert.equal(packet?.cmd, 'unsuback')
-  t.assert.equal(packet.messageId, 41)
-}
-
-test('maxSubscriptions (UNSUBSCRIBE): an over-limit UNSUBSCRIBE packet drops the connection', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
-  await expectDropped(t, s, ghostTopics(6), 5)
-})
-
-test('maxSubscriptions (UNSUBSCRIBE): repeated filters count toward the cap', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
-  await expectDropped(t, s, Array(6).fill('ghost/0'), 5)
-})
-
-test('maxSubscriptions (UNSUBSCRIBE): a packet at the cap is allowed', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
-  await expectUnsuback(t, s, 5)
-})
-
-test('maxSubscriptions (UNSUBSCRIBE): the default cap applies when not configured', async (t) => {
-  const s = await createAndConnect(t)
-  await expectDropped(t, s, ghostTopics(1001), 1000)
-})
-
-test('maxSubscriptions (UNSUBSCRIBE): 0 disables the bound', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 0 } })
-  await expectUnsuback(t, s, 1500)
-})
-
-for (const bad of [-5, NaN, '5', 1.5, null]) {
-  test(`maxSubscriptions (UNSUBSCRIBE): ${inspect(bad)} falls back to the default, it does not disable the cap`, async (t) => {
-    const s = await createAndConnect(t, { broker: { maxSubscriptions: bad } })
-    await expectDropped(t, s, ghostTopics(1001), 1000)
-  })
-}
-
-test('maxSubscriptions (UNSUBSCRIBE): oversized packets queued before CONNACK are all rejected', async (t) => {
-  const broker = await Aedes.createBroker({ maxSubscriptions: 5 })
-  t.after(() => broker.close())
-
-  // a held subscription makes close() async, so the rest of the queue is drained while closed
-  const first = setup(broker)
-  await connect(first, { connect: { clean: false, clientId: 'pipelined' } })
-  await subscribe(t, first, 'held', 0)
-  first.conn.destroy()
-  await onceOrFail(broker, 'clientDisconnect')
-
-  const clientError = t.mock.fn()
-  broker.on('clientError', clientError)
-  const s = setup(broker)
-  const packets = [{ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clean: false, clientId: 'pipelined', keepalive: 0 }]
-  for (let i = 0; i < 3; i++) {
-    packets.push({ cmd: 'unsubscribe', messageId: 60 + i, unsubscriptions: ghostTopics(6) })
-  }
-  // one write, so the UNSUBSCRIBEs queue behind CONNECT
-  s.conn.write(Buffer.concat(packets.map(p => mqtt.generate(p))))
-
-  await onceOrFail(broker, 'clientError')
-  await delay(50)
-  t.assert.equal(clientError.mock.callCount(), 3, 'every queued oversized packet is rejected')
-})
-
-test('maxSubscriptions (UNSUBSCRIBE): server-side client.unsubscribe() with a topic list is not capped', async (t) => {
-  const s = await createAndConnect(t, { broker: { maxSubscriptions: 5 } })
-  await new Promise((resolve, reject) => {
-    s.client.unsubscribe(ghostTopics(10), err => err ? reject(err) : resolve())
-  })
-})
 
 test('unsubscribe: a persistent session sends persistence only the filters it holds, once each', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'persistent' } })
@@ -208,14 +125,31 @@ async function brokerWithMonitor (t) {
   return { broker, monitor, s }
 }
 
-test('$SYS/unsubscribes: an UNSUBSCRIBE of non-existent topics emits no event and no broadcast', async (t) => {
-  const { broker, monitor, s } = await brokerWithMonitor(t)
-  let emitted = false
-  broker.on('unsubscribe', () => { emitted = true })
+test('unsubscribe: 10k filters the client does not hold get one UNSUBACK and nothing else', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
 
-  await expectUnsuback(t, s, 10)
+  const monitor = setup(broker)
+  await connect(monitor, { connect: { clientId: 'monitor' } })
+  await subscribe(t, monitor, `$SYS/${broker.id}/new/unsubscribes`, 0)
+
+  const s = setup(broker)
+  await connect(s, { connect: { clean: false, clientId: 'ghosts' } })
+  await subscribe(t, s, 'held', 1)
+  const removeSubscriptions = t.mock.method(broker.persistence, 'removeSubscriptions')
+  const unsubscribeEvent = t.mock.fn()
+  broker.on('unsubscribe', unsubscribeEvent)
+
+  s.inStream.write({ cmd: 'unsubscribe', messageId: 41, unsubscriptions: ghostTopics(10000) })
+  const ack = await nextPacketWithTimeOut(s, TIMEOUT)
+  t.assert.equal(ack?.cmd, 'unsuback')
+  t.assert.equal(ack.messageId, 41)
+  await checkNoPacket(t, s, 100)
+
+  t.assert.equal(removeSubscriptions.mock.callCount(), 0, 'no persistence call')
+  t.assert.equal(unsubscribeEvent.mock.callCount(), 0, 'no unsubscribe event')
   await checkNoPacket(t, monitor, 100)
-  t.assert.equal(emitted, false, 'no unsubscribe event')
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['held'], 'held subscription untouched')
 })
 
 test('$SYS/unsubscribes: the event and the broadcast carry only the subscriptions actually removed, once each', async (t) => {
@@ -296,13 +230,11 @@ test('unsubscribe: a failed broker removal does not clobber a SUBSCRIBE that rep
 })
 
 for (const clean of [true, false]) {
-  test(`maxSubscriptions (UNSUBSCRIBE): is not enforced on the disconnect cleanup path (clean: ${clean})`, async (t) => {
+  test(`unsubscribe: the disconnect cleanup removes every live subscription (clean: ${clean})`, async (t) => {
     const s = await createAndConnect(t, { connect: { clean, clientId: `cleanup-${clean}` } })
     for (let i = 0; i < 10; i++) {
       await subscribe(t, s, `topic/${i}`, 0)
     }
-    // lowered after subscribing, as across a restart with a restored session
-    s.broker.maxSubscriptions = 5
 
     const brokerUnsubscribe = t.mock.method(s.broker, 'unsubscribe')
     const unsubscribeEvent = t.mock.fn()
