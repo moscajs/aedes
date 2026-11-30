@@ -3,7 +3,7 @@
 ## Subscription cap (GHSA-7rcr-g932-x8pv)
 
 The release that fixes GHSA-7rcr-g932-x8pv adds the `maxSubscriptions` option.
-It defaults to `0` (unlimited), so nothing changes until you set it. Set it to
+It defaults to `0` (unlimited), so the cap is off until you set it. Set it to
 bound how many distinct topic filters one client may hold: a client can
 otherwise grow the broker's memory without bound. Past the cap, each new filter
 gets the `SUBACK` failure code `0x80` (`128`), the same code an

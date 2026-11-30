@@ -455,3 +455,35 @@ test('maxSubscriptions: at the cap a pending re-subscribe passes and a new filte
   }
   t.assert.deepEqual(granted, { 1: 0, 2: 128 })
 })
+
+// Below the cap, a pending re-subscribe of a live topic is not counted again.
+test('maxSubscriptions: below the cap a pending re-subscribe and a new filter both pass', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: { maxSubscriptions: 2 },
+    connect: { clean: false }
+  })
+  await subscribeMultiple(t, s, [{ topic: 'live', qos: 0 }], [0])
+
+  writePipelined(s, ['live', 'new'].map((topic, i) =>
+    ({ cmd: 'subscribe', messageId: i + 1, subscriptions: [{ topic, qos: 0 }] })))
+
+  const granted = {}
+  for (let i = 0; i < 2; i++) {
+    const suback = await nextPacket(s)
+    granted[suback.messageId] = suback.granted[0]
+  }
+  t.assert.deepEqual(granted, { 1: 0, 2: 0 })
+})
+
+// A malformed filter closes the connection whether or not the cap refuses it.
+test('maxSubscriptions: a malformed filter past the cap still closes the connection', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
+  await subscribeMultiple(t, s, [{ topic: 'held', qos: 0 }], [0])
+
+  const clientError = once(s.broker, 'clientError')
+  s.inStream.write({ cmd: 'subscribe', messageId: 25, subscriptions: [{ topic: 'a/#/b', qos: 0 }] })
+  // a SUBACK instead of the error fails here rather than hanging
+  const first = await Promise.race([clientError.then(([, err]) => err), nextPacket(s)])
+  t.assert.ok(first instanceof Error, 'clientError, not a SUBACK')
+  t.assert.match(first.message, /SUBSCRIBE/)
+})
