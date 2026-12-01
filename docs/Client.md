@@ -120,7 +120,7 @@ Subscribe client to the list of topics.
 
 `callback`  will be invoked when the subscription is completed.
 
-It runs after the client's earlier `SUBSCRIBE` and `UNSUBSCRIBE` packets and server-side calls have taken effect, in order. If the client has disconnected, or disconnects before the call starts, `callback` gets a `connection closed` error; a call already running when the client disconnects may not call back. Do not wait for this callback from inside `authorizeSubscribe` or a persistence call for the same client: the call runs after the current one, so the wait never ends. Calling it without waiting is fine.
+It runs after the client's earlier `SUBSCRIBE` and `UNSUBSCRIBE` packets and server-side calls have taken effect, in order, and `callback` runs after the broker's `subscribe` or `unsubscribe` event. If the client has disconnected, or disconnects before the call starts, `callback` gets a `connection closed` error; a call already running when the client disconnects may not call back. Without `callback`, an error is emitted as `clientError`. Do not wait for this callback from inside `authorizeSubscribe` or a persistence call for the same client: the call runs after the current one, so the wait never ends. Calling it without waiting is fine.
 
 These subscriptions count against the broker's [`maxSubscriptions`](./Aedes.md#new-aedesoptions) cap like the client's own: filters past it are refused with `qos` `128` in the `subscribe` event, while `callback` is called with no error.
 
@@ -140,7 +140,7 @@ Unsubscribe client to the list of topics.
 
 `callback`  will be invoked when the unsubscriptions are completed.
 
-It runs after the client's earlier `SUBSCRIBE` and `UNSUBSCRIBE` packets and server-side calls have taken effect, in order. If the client has disconnected, or disconnects before the call starts, `callback` gets a `connection closed` error; a call already running when the client disconnects may not call back. Do not wait for this callback from inside `authorizeSubscribe` or a persistence call for the same client: the call runs after the current one, so the wait never ends. Calling it without waiting is fine.
+It is queued and reported like [client.subscribe](#clientsubscribe-subscriptions-callback).
 
 Topics the client is not subscribed to are skipped and do not appear in the broker's [`unsubscribe`](./Aedes.md#event-unsubscribe) event.
 

@@ -2,8 +2,9 @@
 
 ## Upgrading to 1.3.0
 
-Version 1.3.0 fixes three security advisories. Each changes behaviour that
-plugins, monitoring and custom persistences can see.
+Version 1.3.0 fixes three security advisories. No API is removed; the notes
+below list behaviour that plugins, monitoring and custom persistences may
+notice.
 
 ### Subscription cap (GHSA-7rcr-g932-x8pv)
 
@@ -44,8 +45,8 @@ What an `UNSUBSCRIBE` reports and stores:
   filters and is not called when there are none. This also applies to
   server-side `client.unsubscribe()`. The `subscribe` event is unchanged.
 
-A custom persistence must not rely on receiving filters the client does not
-hold. As a consequence, a stored filter that is not live, for example one left
+A custom persistence no longer receives filters the client does not hold. As a
+consequence, a stored filter that is not live, for example one left
 by a server-side `client.unsubscribe()` without a `messageId`, is no longer
 removed by the client's own `UNSUBSCRIBE`; remove it with
 `persistence.removeSubscriptions` or a clean session.
@@ -59,9 +60,11 @@ How a client's `SUBSCRIBE` and `UNSUBSCRIBE` are processed:
 - After: they take effect one at a time, in arrival order, as in Mosquitto,
   EMQX and VerneMQ, together with server-side `client.subscribe()` and
   `client.unsubscribe()` calls for that client. A slow `authorizeSubscribe` or
-  persistence write therefore delays that client's later packets, including
-  `PUBLISH`. When the client disconnects, calls that have not started are
-  dropped and get a `connection closed` error, as do calls made after it.
+  persistence write therefore delays packets from that client's later reads,
+  including `PUBLISH`. When the client disconnects, calls that have not started
+  are dropped and get a `connection closed` error, as do calls made after it. A
+  server-side call's callback now runs after its `subscribe` or `unsubscribe`
+  event; without a callback, an error goes to `clientError`.
 - Do not wait for a `client.subscribe()` or `client.unsubscribe()` callback of
   the same client from inside `authorizeSubscribe` or a persistence call: the
   call runs after the current one, so the wait never ends. Calling it without
