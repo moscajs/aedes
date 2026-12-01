@@ -45,7 +45,7 @@
   - `queueLimit` `<number>` maximum number of queued messages before client session is established. If number of queued items exceeds, `connectionError` throws an error `Client queue limit reached`. __Default__: `42`
   - `maxInflightInbound` `<number>` broker-side hard cap on the number of inbound QoS 2 `PUBLISH` a single client may hold in flight (stored awaiting `PUBREL`). Bounds the per-client incoming persistence map so a client that keeps sending fresh QoS 2 message identifiers while withholding `PUBREL` cannot grow it toward the 16-bit messageId ceiling. Exceeding it emits `clientError` with `maxInflightInbound exceeded: <limit> inbound QoS 2 messages already awaiting PUBREL` and drops the connection; MQTT 3.1.1 has no reason code to send instead. Counts packets, not bytes — pair it with a transport-level frame limit if you need a byte bound. `0` disables the cap and restores pre-1.1.3 behaviour, which is what GHSA-5jvp-3p2v-5qgf describes; a value that is not a non-negative integer falls back to the default rather than disabling it. __Default__: `1000`
   - `maxSubscriptions` `<number>` broker-side cap on the number of distinct topic filters per client. Set it to bound the per-client subscription map and the broker's routing trie, which a single unauthenticated connection can otherwise grow without bound — a remote denial of service (kernel OOM-kill or a CPU/GC death spiral; see GHSA-7rcr-g932-x8pv). `0` means unlimited, and so does any value that is not a non-negative integer (`Infinity` and numeric strings included). __Default__: `0`
-    - Each `SUBSCRIBE` is checked filter by filter. A new filter that would take the client past `maxSubscriptions` gets the `SUBACK` failure code `0x80` (`128`) without calling `authorizeSubscribe`; it is reported like an `authorizeSubscribe` denial, with no `clientError`, and the client stays connected. A packet may carry more filters than the cap: re-subscribing a held topic always passes and takes no extra slot, and a filter repeated in one packet counts once. Denied filters do not count, and unsubscribing frees a slot. A filter still waiting on `authorizeSubscribe` or the persistence write already counts, so a client below the cap can get `0x80` while its earlier filters settle, and an `authorizeSubscribe` that never calls back keeps its slot for the rest of the connection.
+    - Each `SUBSCRIBE` is checked filter by filter. A new filter that would take the client past `maxSubscriptions` gets the `SUBACK` failure code `0x80` (`128`) without calling `authorizeSubscribe`; it is reported like an `authorizeSubscribe` denial, with no `clientError`, and the client stays connected. A packet may carry more filters than the cap: re-subscribing a held topic always passes and takes no extra slot, and a filter repeated in one packet counts once. Denied filters do not count, and unsubscribing frees a slot. A client's `SUBSCRIBE` and `UNSUBSCRIBE` packets are handled one at a time, so the count each packet is checked against is exact; an `authorizeSubscribe` that never calls back holds up that client's later packets.
     - The server-side `client.subscribe()` is capped the same way; see [client.subscribe](./Client.md#clientsubscribe-subscriptions-callback).
     - Session restore is not capped, so a stored session larger than the cap is restored whole. The cap is per connection, not broker-wide: with an asynchronous persistence (Redis, MongoDB, ...), a `clean: false` client that takes over its own session faster than the store write lands can store somewhat more filters than the cap. Bound the number of connections for a broker-wide limit.
     - With an `authorizeSubscribe` that rewrites topics, the cap check looks up the topic the client sent while the subscription is stored under the rewritten one, so at the cap re-subscribing a rewritten filter is refused. The cap only holds if rewriting an already rewritten topic leaves it unchanged (`f(f(t)) = f(t)`): a plain prefix such as `'tenant/' + topic` fails this, and a client can then re-send its stored topics to grow past the cap. Make such a rewrite skip topics that already carry the prefix.
@@ -210,11 +210,13 @@ Server publishes a SYS topic `$SYS/<aedes.id>/new/subscribes` to inform a client
 - `unsubscriptions` `Array<string>`
 - `client` [`<Client>`](./Client.md)
 
-Emitted when `client` successfully unsubscribe the `subscriptions` in server.
+Emitted when `client` successfully unsubscribes from one or more topics in server.
 
-`unsubscriptions` are an array of unsubscribed topics.
+`unsubscriptions` lists the topic filters the client held that were removed, once each. A filter the client does not hold needs no further processing ([MQTT-3.10.4-1]): it is left out of this event and of the `$SYS` broadcast below, and it is not sent to persistence. When no filter matched, the event is not emitted at all. A client's `SUBSCRIBE` and `UNSUBSCRIBE` take effect one at a time, in arrival order, so this event and [`subscribe`](#event-subscribe) come in packet order.
 
-Server publishes a SYS topic `$SYS/<aedes.id>/new/unsubscribers` to inform a client successfully unsubscribed to one or more topics. The payload is a JSON that has `clientId` and `subs` props, `subs` equals to `unsubscriptions` array.
+An `UNSUBSCRIBE` with any number of valid filters is answered with an `UNSUBACK` ([MQTT-3.10.4-5]), unless removing them from the broker or from persistence fails: then `clientError` is emitted and the connection is closed.
+
+Server publishes a SYS topic `$SYS/<aedes.id>/new/unsubscribes` to inform a client successfully unsubscribed from one or more topics. The payload is a JSON that has `clientId` and `subs` props, `subs` equals to `unsubscriptions` array; it is not published when the event is not emitted.
 
 ## Event: connackSent
 
@@ -406,6 +408,8 @@ Invoked when
 
 1. restore subscriptions in non-clean session.
 2. incoming client [`SUBSCRIBE`][SUBSCRIBE]
+
+A client's `SUBSCRIBE` and `UNSUBSCRIBE` packets, and server-side [`client.subscribe()`](./Client.md#clientsubscribe-subscriptions-callback) and [`client.unsubscribe()`](./Client.md#clientunsubscribe-unsubscriptions-callback) calls for it, are handled one at a time, in arrival order, as in Mosquitto, EMQX and VerneMQ. A slow `authorizeSubscribe` or persistence write therefore also delays packets from that client's later reads, including `PUBLISH`; other clients are not affected. Do not wait for a `client.subscribe()` or `client.unsubscribe()` callback of the same client from here: that call runs after the current one, so waiting for it never ends. Calling it without waiting is fine.
 
 `subscription` is a dictionary object like `{ topic: hello, qos: 0 }`.
 

@@ -216,6 +216,8 @@ expectType<void>(
 expectType<void>(client.unsubscribe({} as Subscription))
 expectType<void>(client.unsubscribe([] as Subscription[]))
 expectType<void>(client.unsubscribe({} as UnsubscribePacket))
+expectType<void>(client.unsubscribe('topic'))
+expectType<void>(client.unsubscribe(['topic']))
 
 expectType<void>(client.emptyOutgoingQueue())
 expectType<void>(client.emptyOutgoingQueue(() => {}))
