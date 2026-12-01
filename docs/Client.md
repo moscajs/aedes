@@ -120,6 +120,8 @@ Subscribe client to the list of topics.
 
 `callback`  will be invoked when the subscription is completed.
 
+It runs after the client's earlier `SUBSCRIBE` and `UNSUBSCRIBE` packets and server-side calls have taken effect, in order. If the client disconnects first, `callback` gets a `connection closed` error.
+
 These subscriptions count against the broker's [`maxSubscriptions`](./Aedes.md#new-aedesoptions) cap like the client's own: filters past it are refused with `qos` `128` in the `subscribe` event, while `callback` is called with no error.
 
 ## client.unsubscribe (unsubscriptions, [callback])
@@ -137,6 +139,8 @@ Unsubscribe client to the list of topics.
 3. a full [`UNSUBSCRIBE`][UNSUBSCRIBE]
 
 `callback`  will be invoked when the unsubscriptions are completed.
+
+It runs after the client's earlier `SUBSCRIBE` and `UNSUBSCRIBE` packets and server-side calls have taken effect, in order. If the client disconnects first, `callback` gets a `connection closed` error.
 
 Topics the client is not subscribed to are skipped and do not appear in the broker's [`unsubscribe`](./Aedes.md#event-unsubscribe) event.
 
