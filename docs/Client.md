@@ -120,6 +120,8 @@ Subscribe client to the list of topics.
 
 `callback`  will be invoked when the subscription is completed.
 
+These subscriptions count against the broker's [`maxSubscriptions`](./Aedes.md#new-aedesoptions) cap like the client's own: filters past it are refused with `qos` `128` in the `subscribe` event, while `callback` is called with no error.
+
 ## client.unsubscribe (unsubscriptions, [callback])
 
 - `unsubscriptions` `<object>`
@@ -135,6 +137,8 @@ Unsubscribe client to the list of topics.
 3. a full [`UNSUBSCRIBE`][UNSUBSCRIBE]
 
 `callback`  will be invoked when the unsubscriptions are completed.
+
+Without a `messageId`, only the live subscription is removed: on a `clean: false` session the stored filter stays, frees no persistence space, and comes back when the session is restored (session restore is not capped by `maxSubscriptions`). To remove it from the store too, also call `await broker.persistence.removeSubscriptions(client, topics)`. Do not pass a `messageId` for this: it makes the broker send the client an `UNSUBACK` for an `UNSUBSCRIBE` it never sent, whose id may collide with one of its own.
 
 ## client.close ([callback])
 

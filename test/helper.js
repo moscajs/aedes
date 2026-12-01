@@ -336,11 +336,13 @@ async function * packetGenerator (parser, sourceStream, opts = {
           yield packet
         } else {
           // There is buffered data ready
-          // If we're emptying the queue, resume source
+          const packet = queue.shift()
+          // If we're emptying the queue, resume source (checked after the shift,
+          // or a queue drained to empty here stays paused forever)
           if (queue.length <= lowWaterMark) {
             sourceStream.resume()
           }
-          yield queue.shift()
+          yield packet
         }
       }
     }
