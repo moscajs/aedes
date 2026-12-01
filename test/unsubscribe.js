@@ -13,7 +13,8 @@ import {
   withTimeout
 } from './helper.js'
 
-// GHSA-c2x5-2w4r-hm72: UNSUBSCRIBE handling of held, in-flight and unheld filters.
+// GHSA-c2x5-2w4r-hm72: UNSUBSCRIBE of held and unheld filters, and the per-client
+// order of SUBSCRIBE and UNSUBSCRIBE jobs.
 
 // Fail fast instead of hanging to the suite timeout when an awaited event never fires.
 const TIMEOUT = 2000
@@ -39,7 +40,7 @@ test('unsubscribe: a persistent session sends persistence only the filters it ho
 
 for (const maxSubscriptions of [1000, 0]) {
   test(`unsubscribe: a SUBSCRIBE pipelined just before the UNSUBSCRIBE takes effect first (maxSubscriptions: ${maxSubscriptions})`, async (t) => {
-    const s = await createAndConnect(t, { broker: { maxSubscriptions }, connect: { clean: false, clientId: 'in-flight' } })
+    const s = await createAndConnect(t, { broker: { maxSubscriptions }, connect: { clean: false, clientId: 'pipelined' } })
     const removeSubscriptions = t.mock.method(s.broker.persistence, 'removeSubscriptions')
     const unsubscribeEvent = onceOrFail(s.broker, 'unsubscribe')
 
@@ -53,7 +54,7 @@ for (const maxSubscriptions of [1000, 0]) {
     await delay(50)
 
     t.assert.deepEqual(Object.keys(s.client.subscriptions), [], 'not subscribed in memory')
-    t.assert.deepEqual(await s.broker.persistence.subscriptionsByClient({ id: 'in-flight' }), [], 'not subscribed in persistence')
+    t.assert.deepEqual(await s.broker.persistence.subscriptionsByClient({ id: 'pipelined' }), [], 'not subscribed in persistence')
     t.assert.deepEqual(removeSubscriptions.mock.calls.map(c => c.arguments[1]), [['a']], 'the store gets the repeated filter once')
     const [unsubscriptions] = await unsubscribeEvent
     t.assert.deepEqual(unsubscriptions, ['a'], 'the just-subscribed filter is reported')
@@ -63,8 +64,9 @@ for (const maxSubscriptions of [1000, 0]) {
 // third QoS 1: same options as the first; QoS 2: replaces them
 for (const lastQos of [1, 2]) {
   test(`unsubscribe: SUBSCRIBE, UNSUBSCRIBE, SUBSCRIBE of one filter take effect in packet order (last QoS ${lastQos})`, async (t) => {
-    let releaseAuth
+    let releaseAuth, authorizing
     const slowAuth = new Promise(resolve => { releaseAuth = resolve })
+    const authStarted = new Promise(resolve => { authorizing = resolve })
     let first = true
     const s = await createAndConnect(t, {
       broker: {
@@ -72,6 +74,7 @@ for (const lastQos of [1, 2]) {
           // the first SUBSCRIBE of 'b' is authorized slowly
           if (sub.topic === 'b' && first) {
             first = false
+            authorizing()
             return slowAuth.then(() => callback(null, sub))
           }
           callback(null, sub)
@@ -80,9 +83,11 @@ for (const lastQos of [1, 2]) {
       connect: { clean: false, clientId: 'ordered' }
     })
     const realRemoveSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
-    let releaseStore
+    let releaseStore, removing
     const slowStore = new Promise(resolve => { releaseStore = resolve })
+    const removeStarted = new Promise(resolve => { removing = resolve })
     t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
+      removing()
       await slowStore
       return realRemoveSubscriptions(client, subs)
     })
@@ -95,11 +100,11 @@ for (const lastQos of [1, 2]) {
       mqtt.generate({ cmd: 'unsubscribe', messageId: 91, unsubscriptions: ['b'] }),
       mqtt.generate({ cmd: 'subscribe', messageId: 92, subscriptions: [{ topic: 'b', qos: lastQos }] })
     ]))
-    await delay(20)
+    await withTimeout(authStarted, TIMEOUT, null)
     t.assert.deepEqual(events, [], 'nothing takes effect while the first SUBSCRIBE is pending')
     releaseAuth()
     t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.messageId, 90)
-    await delay(20)
+    await withTimeout(removeStarted, TIMEOUT, null)
     t.assert.deepEqual(events, ['subscribe 1'], 'the last SUBSCRIBE waits for the UNSUBSCRIBE')
     releaseStore()
     t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.messageId, 91)
@@ -113,7 +118,7 @@ for (const lastQos of [1, 2]) {
   })
 }
 
-test('unsubscribe: a subscription re-subscribed with other options can still be unsubscribed', async (t) => {
+test('queue: a subscription re-subscribed with other options can still be unsubscribed', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'options' } })
   await subscribe(t, s, 'a', 0)
   await subscribe(t, s, 'a', 1)
@@ -126,7 +131,7 @@ test('unsubscribe: a subscription re-subscribed with other options can still be 
   t.assert.deepEqual(await s.broker.persistence.subscriptionsByClient({ id: 'options' }), [])
 })
 
-test('unsubscribe: a slow SUBSCRIBE does not hold back a PUBLISH', async (t) => {
+test('queue: a slow SUBSCRIBE does not hold back a PUBLISH in the same read', async (t) => {
   let releaseAuth
   const slowAuth = new Promise(resolve => { releaseAuth = resolve })
   const s = await createAndConnect(t, {
@@ -184,9 +189,11 @@ test('unsubscribe: a SUBSCRIBE pipelined behind a slow store removal runs after 
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'late-subscribe' } })
   await subscribe(t, s, 'a', 1)
   const realRemoveSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
-  let release
+  let release, removing
   const held = new Promise(resolve => { release = resolve })
+  const removeStarted = new Promise(resolve => { removing = resolve })
   t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
+    removing()
     await held
     return realRemoveSubscriptions(client, subs)
   })
@@ -195,7 +202,7 @@ test('unsubscribe: a SUBSCRIBE pipelined behind a slow store removal runs after 
     mqtt.generate({ cmd: 'unsubscribe', messageId: 77, unsubscriptions: ['a', 'b'] }),
     mqtt.generate({ cmd: 'subscribe', messageId: 78, subscriptions: [{ topic: 'b', qos: 1 }] })
   ]))
-  await delay(20)
+  await withTimeout(removeStarted, TIMEOUT, null)
   t.assert.deepEqual(Object.keys(s.client.subscriptions), [], 'the SUBSCRIBE waits for the UNSUBSCRIBE')
   release()
   t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
@@ -275,13 +282,17 @@ test('unsubscribe: server-side client.unsubscribe() takes topic strings', async 
   t.assert.deepEqual(Object.keys(s.client.subscriptions), [])
 })
 
-test('unsubscribe: SUBSCRIBEs queued behind a pending one are dropped on close, with no store write', async (t) => {
-  let releaseAuth
+test('queue: server-side calls queued behind a pending SUBSCRIBE are dropped on close, and nothing is stored', async (t) => {
+  let releaseAuth, authorizing
   const slowAuth = new Promise(resolve => { releaseAuth = resolve })
+  const authStarted = new Promise(resolve => { authorizing = resolve })
   const s = await createAndConnect(t, {
     broker: {
       authorizeSubscribe (client, sub, callback) {
-        if (sub.topic === 'slow') return slowAuth.then(() => callback(null, sub))
+        if (sub.topic === 'slow') {
+          authorizing()
+          return slowAuth.then(() => callback(null, sub))
+        }
         callback(null, sub)
       }
     },
@@ -293,20 +304,24 @@ test('unsubscribe: SUBSCRIBEs queued behind a pending one are dropped on close, 
     mqtt.generate({ cmd: 'subscribe', messageId: 93, subscriptions: [{ topic: 'slow', qos: 1 }] }),
     mqtt.generate({ cmd: 'subscribe', messageId: 94, subscriptions: [{ topic: 'queued', qos: 1 }] })
   ]))
-  await delay(20)
+  await withTimeout(authStarted, TIMEOUT, null)
   const queued = new Promise(resolve => s.client.subscribe({ topic: 'server-side', qos: 0 }, resolve))
+  const queuedUnsubscribe = new Promise(resolve => s.client.unsubscribe('slow', resolve))
   const disconnected = onceOrFail(s.broker, 'clientDisconnect')
   s.conn.destroy()
   await disconnected
   t.assert.equal((await withTimeout(queued, TIMEOUT, 'timeout'))?.message, 'connection closed', 'a queued server-side SUBSCRIBE is told')
+  t.assert.equal((await withTimeout(queuedUnsubscribe, TIMEOUT, 'timeout'))?.message, 'connection closed', 'a queued server-side UNSUBSCRIBE is told')
   const late = await new Promise(resolve => s.client.subscribe({ topic: 'late', qos: 0 }, resolve))
   t.assert.equal(late?.message, 'connection closed', 'a server-side SUBSCRIBE after close is refused')
+  const lateUnsubscribe = await new Promise(resolve => s.client.unsubscribe('late', resolve))
+  t.assert.equal(lateUnsubscribe?.message, 'connection closed', 'a server-side UNSUBSCRIBE after close is refused')
   releaseAuth()
   await delay(50)
   t.assert.equal(addSubscriptions.mock.callCount(), 0, 'nothing is stored after close')
 })
 
-test('unsubscribe: a long queue of jobs that finish synchronously does not grow the stack', async (t) => {
+test('queue: a long queue of jobs that finish synchronously does not grow the stack', async (t) => {
   let releaseAuth
   const slowAuth = new Promise(resolve => { releaseAuth = resolve })
   const s = await createAndConnect(t, {
@@ -322,9 +337,74 @@ test('unsubscribe: a long queue of jobs that finish synchronously does not grow 
   for (let i = 0; i < 50000; i++) {
     s.client.unsubscribe('ghost', () => finished++)
   }
+  await delay(10)
+  t.assert.equal(finished, 0, 'server-side UNSUBSCRIBEs wait for the pending SUBSCRIBE')
   releaseAuth()
   await subscribed
   t.assert.equal(finished, 50000)
+})
+
+test('queue: a fire-and-forget client.subscribe() from authorizeSubscribe runs after the current job', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: {
+      authorizeSubscribe (client, sub, callback) {
+        // waiting for this callback here would deadlock: the call runs after this job
+        if (sub.topic === 'x') client.subscribe({ topic: 'x/extra', qos: 0 }, () => {})
+        callback(null, sub)
+      }
+    }
+  })
+  const events = []
+  s.broker.on('subscribe', subs => events.push(subs.map(sub => sub.topic).join()))
+
+  await subscribe(t, s, 'x', 0)
+  await delay(20)
+  t.assert.deepEqual(events, ['x', 'x/extra'])
+  t.assert.deepEqual(Object.keys(s.client.subscriptions).sort(), ['x', 'x/extra'])
+})
+
+test('queue: server-side calls without a messageId report their events in call order', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: {
+      authorizeSubscribe (client, sub, callback) {
+        callback(null, sub.topic.startsWith('deny') ? null : sub)
+      }
+    }
+  })
+  const events = []
+  s.broker.on('subscribe', subs => events.push('sub ' + subs.map(sub => sub.topic)))
+  s.broker.on('unsubscribe', subs => events.push('unsub ' + subs))
+
+  // a denied SUBSCRIBE finishes synchronously, so it would overtake a job that finished before emitting
+  const calls = [
+    cb => s.client.subscribe({ topic: 'a', qos: 0 }, cb),
+    cb => s.client.unsubscribe('a', cb),
+    cb => s.client.subscribe({ topic: 'deny/1', qos: 0 }, cb),
+    cb => s.client.subscribe({ topic: 'b', qos: 0 }, cb),
+    cb => s.client.subscribe({ topic: 'deny/2', qos: 0 }, cb)
+  ]
+  await Promise.all(calls.map(call => new Promise(resolve => call(resolve))))
+  t.assert.deepEqual(events, ['sub a', 'unsub a', 'sub deny/1', 'sub b', 'sub deny/2'])
+})
+
+test('queue: a throwing authorizeSubscribe fails its own job, and later jobs still run', async (t) => {
+  let thrown = false
+  const s = await createAndConnect(t, {
+    broker: {
+      authorizeSubscribe (client, sub, callback) {
+        if (sub.topic === 'boom' && !thrown) {
+          thrown = true
+          throw new Error('authorizer threw')
+        }
+        callback(null, sub)
+      }
+    }
+  })
+  const failed = await new Promise(resolve => s.client.subscribe({ topic: 'boom', qos: 0 }, resolve))
+  t.assert.equal(failed?.message, 'authorizer threw')
+  const ok = await withTimeout(new Promise(resolve => s.client.subscribe({ topic: 'fine', qos: 0 }, resolve)), TIMEOUT, 'timeout')
+  t.assert.equal(ok, undefined, 'the next job runs')
+  t.assert.ok(s.client.subscriptions.fine)
 })
 
 async function brokerWithMonitor (t, connectOpts = { clientId: 'attacker' }) {

@@ -101,7 +101,7 @@ test('maxSubscriptions: pipelined SUBSCRIBEs on a persistent session cannot pass
 })
 
 // The same new topic in two pipelined packets takes one slot, not two.
-test('maxSubscriptions: one topic pending in two packets takes one slot', async (t) => {
+test('maxSubscriptions: one topic in two pipelined packets takes one slot', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 1 },
     connect: { clean: false }
@@ -219,9 +219,9 @@ test('maxSubscriptions: a bad value falls back to unlimited', async (t) => {
   }
 })
 
-// authorizeSubscribe may rewrite sub.topic in place (docs/Aedes.md); the slot
-// must be released under the topic that was reserved.
-test('maxSubscriptions: a topic rewritten by authorizeSubscribe releases its slot', async (t) => {
+// authorizeSubscribe may rewrite sub.topic in place (docs/Aedes.md); unsubscribing
+// the rewritten topic frees its slot.
+test('maxSubscriptions: a topic rewritten by authorizeSubscribe frees its slot when unsubscribed', async (t) => {
   const s = await createAndConnect(t, {
     broker: {
       maxSubscriptions: 1,
@@ -239,7 +239,7 @@ test('maxSubscriptions: a topic rewritten by authorizeSubscribe releases its slo
   }
 })
 
-test('maxSubscriptions: a failed persistence write releases its slot', async (t) => {
+test('maxSubscriptions: a failed persistence write is a client error', async (t) => {
   const s = await createAndConnect(t, {
     broker: { maxSubscriptions: 5 },
     connect: { clean: false }
@@ -366,10 +366,10 @@ test('maxSubscriptions: a double authorizeSubscribe callback settles once', asyn
   t.assert.equal(client._subscriptionCount, 1)
 })
 
-// A pending re-subscribe of a live topic is not counted again; at the cap the
-// new filter is refused (and the pending scan stops early), below it granted.
+// A re-subscribe of a live topic is not counted again; at the cap the new filter
+// is refused, below it granted.
 for (const [max, expected] of [[1, 128], [2, 0]]) {
-  test(`maxSubscriptions: a pending re-subscribe and a new filter with cap ${max}`, async (t) => {
+  test(`maxSubscriptions: a re-subscribe and a new filter with cap ${max}`, async (t) => {
     const s = await createAndConnect(t, {
       broker: { maxSubscriptions: max },
       connect: { clean: false }
