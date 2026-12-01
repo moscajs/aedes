@@ -124,7 +124,7 @@ These subscriptions count against the broker's [`maxSubscriptions`](./Aedes.md#n
 
 ## client.unsubscribe (unsubscriptions, [callback])
 
-- `unsubscriptions` `<object>`
+- `unsubscriptions` `<string>` | `<string[]>` | `<object>`
 - `callback` `<Function>` `(error) => void`
   - error `<Error>` | `null`
 

@@ -60,32 +60,78 @@ for (const maxSubscriptions of [1000, 0]) {
   })
 }
 
-test('unsubscribe: a SUBSCRIBE sent after the UNSUBSCRIBE survives a slow store removal', async (t) => {
-  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'later' } })
-  const realRemoveSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
-  let release
-  const resubscribed = new Promise(resolve => { release = resolve })
-  t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
-    await realRemoveSubscriptions(client, subs)
-    await resubscribed
+// QoS 1 confirms the in-flight subscription, QoS 0 replaces it
+for (const qos of [1, 0]) {
+  test(`unsubscribe: a SUBSCRIBE sent after the UNSUBSCRIBE survives a slow store removal (QoS ${qos})`, async (t) => {
+    const s = await createAndConnect(t, { connect: { clean: false, clientId: 'later' } })
+    const realRemoveSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
+    let release
+    const resubscribed = new Promise(resolve => { release = resolve })
+    t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
+      await realRemoveSubscriptions(client, subs)
+      await resubscribed
+    })
+
+    // 'b' is in flight when the UNSUBSCRIBE arrives; the store removal is held open
+    s.conn.write(Buffer.concat([
+      mqtt.generate({ cmd: 'subscribe', messageId: 83, subscriptions: [{ topic: 'b', qos: 1 }] }),
+      mqtt.generate({ cmd: 'unsubscribe', messageId: 84, unsubscriptions: ['b'] })
+    ]))
+    t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'suback')
+    // a newer SUBSCRIBE of 'b' (same QoS: confirms it; other QoS: replaces it), acked before the removal ends, must win
+    await subscribe(t, s, 'b', qos, 85)
+    release()
+    t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+    await delay(50)
+
+    t.assert.deepEqual(Object.keys(s.client.subscriptions), ['b'], 'still subscribed in memory')
+    const stored = await s.broker.persistence.subscriptionsByClient({ id: 'later' })
+    t.assert.deepEqual(stored.map(sub => sub.topic), ['b'], 'and in persistence')
   })
+}
 
-  // 'b' is in flight when the UNSUBSCRIBE arrives; the store removal is held open
-  s.conn.write(Buffer.concat([
-    mqtt.generate({ cmd: 'subscribe', messageId: 83, subscriptions: [{ topic: 'b', qos: 1 }] }),
-    mqtt.generate({ cmd: 'unsubscribe', messageId: 84, unsubscriptions: ['b'] })
-  ]))
-  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'suback')
-  // a newer SUBSCRIBE of 'b', acknowledged before the removal ends, must win
-  await subscribe(t, s, 'b', 1, 85)
-  release()
-  t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
-  await delay(50)
+// newer QoS 1: the older SUBSCRIBE confirms it; QoS 2: the older one replaces it
+for (const newerQos of [1, 2]) {
+  test(`unsubscribe: an older SUBSCRIBE finishing after a newer one does not expose the newer one to the UNSUBSCRIBE (newer QoS ${newerQos})`, async (t) => {
+    let releaseAuth
+    const slowAuth = new Promise(resolve => { releaseAuth = resolve })
+    let first = true
+    const s = await createAndConnect(t, {
+      broker: {
+        authorizeSubscribe (client, sub, callback) {
+          // the first SUBSCRIBE of 'b' is authorized late, after the newer one
+          if (sub.topic === 'b' && first) {
+            first = false
+            return slowAuth.then(() => callback(null, sub))
+          }
+          callback(null, sub)
+        }
+      },
+      connect: { clean: false, clientId: 'reorder' }
+    })
+    const realRemoveSubscriptions = s.broker.persistence.removeSubscriptions.bind(s.broker.persistence)
+    let releaseStore
+    const slowStore = new Promise(resolve => { releaseStore = resolve })
+    t.mock.method(s.broker.persistence, 'removeSubscriptions', async (client, subs) => {
+      await realRemoveSubscriptions(client, subs)
+      await slowStore
+    })
 
-  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['b'], 'still subscribed in memory')
-  const stored = await s.broker.persistence.subscriptionsByClient({ id: 'later' })
-  t.assert.deepEqual(stored.map(sub => sub.topic), ['b'], 'and in persistence')
-})
+    s.conn.write(Buffer.concat([
+      mqtt.generate({ cmd: 'subscribe', messageId: 90, subscriptions: [{ topic: 'b', qos: 1 }] }),
+      mqtt.generate({ cmd: 'unsubscribe', messageId: 91, unsubscriptions: ['b'] }),
+      mqtt.generate({ cmd: 'subscribe', messageId: 92, subscriptions: [{ topic: 'b', qos: newerQos }] })
+    ]))
+    t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.messageId, 92, 'the newer SUBSCRIBE is acked first')
+    releaseAuth()
+    t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.messageId, 90)
+    releaseStore()
+    t.assert.equal((await nextPacketWithTimeOut(s, TIMEOUT))?.cmd, 'unsuback')
+    await delay(50)
+
+    t.assert.deepEqual(Object.keys(s.client.subscriptions), ['b'], 'the SUBSCRIBE sent after the UNSUBSCRIBE wins')
+  })
+}
 
 test('unsubscribe: a held filter re-subscribed in flight is reported once', async (t) => {
   const s = await createAndConnect(t, { connect: { clean: false, clientId: 'refresh' } })
@@ -195,6 +241,18 @@ test('unsubscribe: an UNSUBSCRIBE of a filter denied at restore is acked, and th
   await delay(50)
   t.assert.deepEqual(Object.keys(again.client.subscriptions), [], 'not restored')
   t.assert.deepEqual(await broker.persistence.subscriptionsByClient({ id: 'acl-client' }), [], 'not stored')
+})
+
+test('unsubscribe: server-side client.unsubscribe() takes topic strings', async (t) => {
+  const s = await createAndConnect(t)
+  await subscribe(t, s, 'a', 0)
+  await subscribe(t, s, 'b', 0)
+  const unsubscribeEvent = onceOrFail(s.broker, 'unsubscribe')
+
+  await new Promise((resolve, reject) => s.client.unsubscribe('a', err => err ? reject(err) : resolve()))
+  t.assert.deepEqual((await unsubscribeEvent)[0], ['a'])
+  await new Promise((resolve, reject) => s.client.unsubscribe(['b', 'ghost'], err => err ? reject(err) : resolve()))
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), [])
 })
 
 async function brokerWithMonitor (t, connectOpts = { clientId: 'attacker' }) {

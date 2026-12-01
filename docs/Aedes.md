@@ -212,7 +212,7 @@ Server publishes a SYS topic `$SYS/<aedes.id>/new/subscribes` to inform a client
 
 Emitted when `client` successfully unsubscribes from one or more topics in server.
 
-`unsubscriptions` lists the topic filters that were removed, once each: those the client held, in request order, then, on a `clean: false` session, those whose `SUBSCRIBE` was still in flight when the `UNSUBSCRIBE` arrived. A filter the client neither holds nor is still subscribing to needs no further processing ([MQTT-3.10.4-1]): it is left out of this event and of the `$SYS` broadcast below, and it is not sent to persistence. When no filter matched, the event is not emitted at all.
+`unsubscriptions` lists the topic filters that were removed, once each: those the client held, then, for a client `UNSUBSCRIBE` on a `clean: false` session, those whose `SUBSCRIBE` was still in flight when the `UNSUBSCRIBE` arrived. A filter the client neither holds nor is still subscribing to needs no further processing ([MQTT-3.10.4-1]): it is left out of this event and of the `$SYS` broadcast below, and it is not sent to persistence. When no filter matched, the event is not emitted at all.
 
 An `UNSUBSCRIBE` with any number of valid filters is answered with an `UNSUBACK` ([MQTT-3.10.4-5]), unless removing them from the broker or from persistence fails: then `clientError` is emitted and the connection is closed.
 
