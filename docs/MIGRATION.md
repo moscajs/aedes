@@ -30,23 +30,26 @@ and a stored filter denied when a session is restored is removed from it.
 
 The release that fixes GHSA-c2x5-2w4r-hm72 changes what an `UNSUBSCRIBE`
 reports. The `unsubscribe` event and `$SYS/<aedes.id>/new/unsubscribes` now
-list only the filters that were removed, once each: those the client held,
-then, for a client `UNSUBSCRIBE` on a `clean: false` session, those whose
-`SUBSCRIBE` was still in flight. Neither fires when nothing matched. Before,
-both carried the requested list as sent. Server-side `client.unsubscribe()`
-also reports only the held filters it removed. The `subscribe` event is
-unchanged.
+list only the filters the client held and that were removed, once each.
+Neither fires when nothing matched. Before, both carried the requested list as
+sent. The same applies to server-side `client.unsubscribe()`. The `subscribe`
+event is unchanged.
 
 For a client `UNSUBSCRIBE` on a `clean: false` session,
-`persistence.removeSubscriptions` now receives the held filters plus those
-whose `SUBSCRIBE` was in flight, deduplicated, and is not called when there are
-none. The event can list fewer: an in-flight filter that ends up denied, or
-superseded by a newer `SUBSCRIBE`, is removed from the store unreported. A
-custom persistence must not rely on receiving filters the client does not
-hold. As a consequence, a stored filter that is not live, for example one left
-by a server-side `client.unsubscribe()` without a `messageId`, is no longer
-removed by the client's own `UNSUBSCRIBE`; remove it with
-`persistence.removeSubscriptions` or a clean session.
+`persistence.removeSubscriptions` now receives only those same filters and is
+not called when there are none. A custom persistence must not rely on receiving
+filters the client does not hold. As a consequence, a stored filter that is not
+live, for example one left by a server-side `client.unsubscribe()` without a
+`messageId`, is no longer removed by the client's own `UNSUBSCRIBE`; remove it
+with `persistence.removeSubscriptions` or a clean session.
+
+A client's `SUBSCRIBE` and `UNSUBSCRIBE` packets, and server-side
+`client.subscribe()` and `client.unsubscribe()` calls, now take effect one at a
+time, in the order they arrive, as in Mosquitto, EMQX and VerneMQ: each starts
+once the previous one has been authorized, stored and acknowledged. Other
+packets, such as `PUBLISH`, are not held back. When the client disconnects,
+queued ones are dropped; a server-side call among them gets a
+`connection closed` error.
 
 ## From 0.x to 1.x
 
