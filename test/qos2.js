@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import { once } from 'node:events'
 import {
+  brokerPublish,
   checkNoPacket,
   connect,
   createAndConnect,
@@ -10,6 +11,7 @@ import {
   publish,
   setup,
   subscribe,
+  subscribeMultiple,
 } from './helper.js'
 import { Aedes } from '../aedes.js'
 import handle from '../lib/handlers/pubrec.js'
@@ -79,6 +81,44 @@ test('subscribe QoS 2', async (t) => {
   await publish(t, publisher, toPublish)
   await receive(t, subscriber, toPublish)
 })
+
+for (const clean of [true, false]) {
+  test(`QoS 0 cannot discard a pending QoS 2 publication (clean=${clean})`, async (t) => {
+    const subscriber = await createAndConnect(t, { connect: { clean } })
+    await subscribeMultiple(t, subscriber, [
+      { topic: 'status/#', qos: 2 },
+      { topic: 'status/reliable', qos: 2 }
+    ], [2, 2])
+
+    // QoS 2 awaits the default persistence before emission. The later QoS 0
+    // publish can reach the subscriber first even though its broker counter is higher.
+    await Promise.all([
+      brokerPublish(subscriber, { topic: 'status/reliable', payload: 'event', qos: 2 }),
+      brokerPublish(subscriber, { topic: 'status/heartbeat', payload: 'pulse', qos: 0 })
+    ])
+
+    // Both publish callbacks have finished. Read through PINGRESP to check which
+    // publications were actually written without waiting for a missing packet.
+    subscriber.inStream.write({ cmd: 'pingreq' })
+    const received = []
+    for (let packet = await nextPacket(subscriber); packet.cmd !== 'pingresp'; packet = await nextPacket(subscriber)) {
+      received.push(packet)
+    }
+    t.assert.deepEqual(received.map(({ topic, qos, payload }) => [topic, qos, payload.toString()]), [
+      ['status/heartbeat', 0, 'pulse'],
+      ['status/reliable', 2, 'event']
+    ], 'the heartbeat cannot suppress the QoS 2 delivery, even with overlapping filters')
+
+    const { messageId } = received[1]
+    subscriber.inStream.write({ cmd: 'pubrec', messageId })
+    const pubrel = await nextPacket(subscriber)
+    t.assert.equal(pubrel.cmd, 'pubrel')
+    t.assert.equal(pubrel.messageId, messageId)
+    subscriber.inStream.write({ cmd: 'pubcomp', messageId })
+    subscriber.inStream.write({ cmd: 'pingreq' })
+    t.assert.equal((await nextPacket(subscriber)).cmd, 'pingresp')
+  })
+}
 
 test('publish QoS 2 throws error on write', async (t) => {
   t.plan(2)
