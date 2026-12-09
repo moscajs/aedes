@@ -84,12 +84,19 @@ export interface AedesOptions {
   keepaliveLimit?: number;
   queueLimit?: number;
   maxInflightInbound?: number; // broker-side cap on inbound in-flight QoS 2 per client; 0 = unlimited (default: 1000)
-  maxSubscriptions?: number; // broker-side cap on distinct topic filters per client, SUBACK 0x80 past it; 0 = unlimited (default: 0)
+  maxSubscriptions?: number; // broker-side cap on distinct topic filters per client, SUBACK 0x80 (v5: 0x97) past it; 0 = unlimited (default: 0)
   maxClientsIdLength?: number;
   maxTopicLevels?: number; // default: 100, clamped to [1, 100]
   decodeProtocol?: DecodeProtocolHandler;
   trustProxy?: boolean;
   trustedProxies?: string[];
+  // MQTT 5.0 broker limits, advertised in CONNACK.
+  topicAliasMaximum?: number; // max inbound topic alias; 0 disables (default: 0)
+  maximumPacketSize?: number; // max accepted packet size in bytes; 0 = no limit (default: 0)
+  receiveMaximum?: number; // max in-flight QoS 1/2 advertised to v5 clients, capped by maxInflightInbound; enforced for inbound QoS 2 (default: 0 = use maxInflightInbound)
+  sessionExpiryIntervalLimit?: number; // clamp (seconds) on requested Session Expiry Interval; 0 = no cap (default: 0)
+  pendingSessionsLimit?: number; // cap on pending session-expiry / delayed-will entries; 0 = unlimited (default: 0)
+  responseInformation?: string | null | ((client: Client) => string | undefined); // MQTT 5.0 Response Information returned in CONNACK on Request Response Information (null = disabled, the default)
   preConnect?: PreConnectHandler;
   authenticate?: AuthenticateHandler;
   authorizePublish?: AuthorizePublishHandler;
@@ -109,8 +116,21 @@ export class Aedes extends EventEmitter {
 
   on (event: 'closed', listener: () => void): this
   on (
-    event: 'client' | 'clientReady' | 'clientDisconnect' | 'keepaliveTimeout',
+    event: 'client' | 'clientReady' | 'clientDisconnect' | 'keepaliveTimeout' | 'sessionExpired',
     listener: (client: Client) => void
+  ): this
+
+  on (
+    event: 'sessionLimitReached',
+    listener: (
+      client: Client,
+      info: { reason: 'sessionExpiry' | 'willDelay'; limit: number }
+    ) => void
+  ): this
+
+  on (
+    event: 'willDropped',
+    listener: (client: Client, will: NonNullable<ConnectPacket['will']>) => void
   ): this
 
   on (

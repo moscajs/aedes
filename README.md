@@ -78,8 +78,30 @@ Check the [Docker docs](https://github.com/moscajs/aedes-cli#docker)
 - Pluggable middlewares
 - [Dynamic Topics][dynamic_topics] Support
 - MQTT Bridge Support between aedes
-- [MQTT 5.0][mqttv5] _(not support yet)_
+- [MQTT 5.0][mqttv5] _(partial support, see [MQTT 5.0 support](#mqtt-50-support))_
 - [Bridge Protocol][bridge_protocol] _(incoming connections only)_
+
+## MQTT 5.0 support
+
+MQTT 5.0 support is __partial__ and still evolving: behaviour specific to v5 clients may change in minor releases. MQTT 3.1/3.1.1 clients are not affected. What's implemented:
+
+- Reason codes and Reason Strings on acknowledgements, server-initiated DISCONNECT
+- Session Expiry Interval, Will Delay Interval, Message Expiry Interval
+- Payload Format, Content Type, Response Topic, Correlation Data and User Properties forwarding
+- Subscription options (No Local, Retain As Published, Retain Handling) and Subscription Identifiers
+- Inbound Topic Alias, Maximum Packet Size, Receive Maximum (inbound QoS 2), Server Keep Alive
+- Assigned Client Identifier, Request/Response Information, Request Problem Information, Server Reference
+
+Not supported yet:
+
+- Shared Subscriptions (`$share/...` is refused with `0x9E`)
+- Enhanced authentication (AUTH packet exchange)
+- Outbound flow control (the client's Receive Maximum is not enforced on delivery)
+- Outbound (broker-assigned) Topic Alias
+- Multiple Subscription Identifiers when one message matches several subscriptions
+- Session expiry and will-delay timers are kept in memory: they don't survive a broker restart and are not coordinated across a cluster
+
+The full status, per feature, is tracked in [#821](https://github.com/moscajs/aedes/issues/821).
 
 ## Examples
 

@@ -30,8 +30,8 @@ The release that fixes GHSA-7rcr-g932-x8pv adds the `maxSubscriptions` option.
 It defaults to `0` (unlimited), so the cap is off until you set it. Set it to
 bound how many distinct topic filters one client may hold: a client can
 otherwise grow the broker's memory without bound. Past the cap, each new filter
-gets the `SUBACK` failure code `0x80` (`128`), the same code an
-`authorizeSubscribe` denial produces, and the client stays connected. Values
+gets the `SUBACK` failure code `0x80` (`128`), or `0x97` (Quota exceeded) for
+an MQTT 5.0 client, and the client stays connected. Values
 that are not a non-negative integer, such as `Infinity` or a string read from
 an environment variable (`'5000'`), also mean unlimited.
 
