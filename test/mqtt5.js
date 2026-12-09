@@ -45,6 +45,23 @@ async function createServerAndConnect (t, { brokerOptions } = {}) {
   return { broker, server, port, connect }
 }
 
+// Raw v5 client: lets a test withhold PUBREL and read the broker's DISCONNECT off the wire
+function rawV5 (t, port) {
+  const raw = createConnection(port, 'localhost')
+  t.after(() => raw.destroy())
+  raw.on('error', () => {})
+  const parser = createParser({ protocolVersion: 5 })
+  const queue = []
+  let waiting = null
+  parser.on('packet', (p) => {
+    if (waiting) { waiting(p); waiting = null } else { queue.push(p) }
+  })
+  raw.on('data', d => parser.parse(d))
+  const next = () => queue.length ? Promise.resolve(queue.shift()) : new Promise(resolve => { waiting = resolve })
+  const send = packet => raw.write(generate(packet, { protocolVersion: 5 }))
+  return { raw, next, send }
+}
+
 test('MQTT 5.0 client connects and receives a v5 CONNACK', async (t) => {
   t.plan(2)
   const { connect } = await createServerAndConnect(t)
@@ -453,8 +470,11 @@ test('MQTT 5.0 oversized packet is rejected with DISCONNECT 0x95', async (t) => 
   await once(client, 'connect')
 
   const disconnected = once(client, 'disconnect')
-  // Payload well beyond the 100-byte limit.
-  client.publish('big/topic', Buffer.alloc(500))
+  // Payload well beyond the 100-byte limit, written raw: mqtt.js >= 5.15 refuses to send it
+  client.stream.write(generate(
+    { cmd: 'publish', topic: 'big/topic', payload: Buffer.alloc(500), qos: 0 },
+    { protocolVersion: 5 }
+  ))
 
   const [packet] = await disconnected
   t.assert.equal(packet.reasonCode, 0x95, 'broker rejected oversized packet')
@@ -1685,4 +1705,74 @@ test('MQTT 5.0 CONNECT with Authentication Data but no Method is a Protocol Erro
   }, { protocolVersion: 5 }))
   const [, err] = await connErr
   t.assert.match(err.message, /authentication data/, 'rejected: auth data without method')
+})
+
+// [GHSA-5jvp-3p2v-5qgf] v5 clients get a 0x93 DISCONNECT instead of a dropped socket
+test('MQTT 5.0 inbound QoS 2 receive window: broker disconnects with 0x93 past maxInflightInbound', async (t) => {
+  t.plan(5)
+  const { port, broker } = await createServerAndConnect(t, { brokerOptions: { maxInflightInbound: 2 } })
+  const c = rawV5(t, port)
+
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-cap', keepalive: 0 })
+  t.assert.equal((await c.next()).cmd, 'connack')
+
+  for (const messageId of [1, 2]) {
+    c.send({ cmd: 'publish', topic: 'q2/win', payload: 'x', qos: 2, messageId })
+    t.assert.equal((await c.next()).cmd, 'pubrec', `pubrec for message ${messageId}`)
+  }
+
+  c.send({ cmd: 'publish', topic: 'q2/win', payload: 'x', qos: 2, messageId: 3 })
+  t.assert.equal((await c.next()).reasonCode, 0x93, '0x93 Receive Maximum exceeded')
+  await t.assert.rejects(
+    broker.persistence.incomingGetPacket({ id: 'rw-cap' }, { messageId: 3 }),
+    'over-limit packet was not persisted'
+  )
+})
+
+test('MQTT 5.0 inbound QoS 2 receive window: advertised receiveMaximum governs over maxInflightInbound', async (t) => {
+  t.plan(3)
+  const { port } = await createServerAndConnect(t, { brokerOptions: { receiveMaximum: 1, maxInflightInbound: 100 } })
+  const c = rawV5(t, port)
+
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-rm', keepalive: 0 })
+  t.assert.equal((await c.next()).properties?.receiveMaximum, 1, 'broker advertised receiveMaximum=1')
+
+  c.send({ cmd: 'publish', topic: 'q2/rm', payload: 'x', qos: 2, messageId: 1 })
+  t.assert.equal((await c.next()).cmd, 'pubrec')
+
+  c.send({ cmd: 'publish', topic: 'q2/rm', payload: 'x', qos: 2, messageId: 2 })
+  t.assert.equal((await c.next()).reasonCode, 0x93, 'second in-flight exceeds advertised receiveMaximum=1')
+})
+
+// [GHSA-p8r9-qf8w-p73r] an expired v5 session must not leave its QoS 2 dedup entries behind
+test('MQTT 5.0 session expiry discards the inbound QoS 2 dedup store', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t)
+  const c = rawV5(t, port)
+
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'exp-q2', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 1 } })
+  t.assert.equal((await c.next()).cmd, 'connack')
+  c.send({ cmd: 'publish', topic: 'q2/exp', payload: 'x', qos: 2, messageId: 7 })
+  t.assert.equal((await c.next()).cmd, 'pubrec')
+
+  const expired = once(broker, 'sessionExpired')
+  c.raw.destroy()
+  await expired
+  await delay(20)
+  await t.assert.rejects(
+    broker.persistence.incomingGetPacket({ id: 'exp-q2' }, { messageId: 7 }),
+    'dedup entry removed with the session'
+  )
+})
+
+// [GHSA-7rcr-g932-x8pv] a refused $share filter is never stored, so it must not use up a maxSubscriptions slot
+test('MQTT 5.0 a refused shared subscription does not count against maxSubscriptions', async (t) => {
+  t.plan(2)
+  const { port } = await createServerAndConnect(t, { brokerOptions: { maxSubscriptions: 1 } })
+  const c = rawV5(t, port)
+
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'share-cap', keepalive: 0 })
+  t.assert.equal((await c.next()).cmd, 'connack')
+  c.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: '$share/g/a', qos: 0 }, { topic: 'b', qos: 0 }] })
+  t.assert.deepEqual((await c.next()).granted, [0x9E, 0], '0x9E for $share, b granted')
 })

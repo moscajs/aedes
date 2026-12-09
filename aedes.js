@@ -24,6 +24,15 @@ const defaultOptions = {
   trustProxy: false,
   trustedProxies: [],
   queueLimit: 42,
+  // Hard cap on concurrent inbound in-flight QoS 2 PUBLISH per client (packets
+  // stored awaiting PUBREL). Bounds the per-client incoming persistence map so
+  // half-open QoS 2 handshakes cannot grow it toward its 16-bit messageId
+  // ceiling. Well above what a pipelining publisher reaches, because MQTT
+  // 3.1.1 has no way to advertise the window to the client. 0 = unlimited.
+  maxInflightInbound: 1000,
+  // Distinct topic filters per client; filters past it get SUBACK 0x80.
+  // 0 = unlimited.
+  maxSubscriptions: 0,
   maxClientsIdLength: 23,
   keepaliveLimit: 0,
   maxTopicLevels: 100,
@@ -54,6 +63,11 @@ const defaultOptions = {
 }
 const version = pkg.version
 
+// a negative, NaN or string value is not a usable bound: take the option's default
+function nonNegativeIntOr (value, fallback) {
+  return Number.isInteger(value) && value >= 0 ? value : fallback
+}
+
 // Hard ceiling for maxTopicLevels: the bundled mqemitter and aedes-persistence
 // build qlobber with its default max_words of 100 and aedes cannot raise it, so
 // a larger value would pass our guard yet still throw `too many words` in the
@@ -78,6 +92,8 @@ export class Aedes extends EventEmitter {
     // internal track for last brokerCounter
     this.counter = 0
     this.queueLimit = opts.queueLimit
+    this.maxInflightInbound = nonNegativeIntOr(opts.maxInflightInbound, defaultOptions.maxInflightInbound)
+    this.maxSubscriptions = nonNegativeIntOr(opts.maxSubscriptions, defaultOptions.maxSubscriptions)
     this.connectTimeout = opts.connectTimeout
     this.keepaliveLimit = opts.keepaliveLimit
     this.maxClientsIdLength = opts.maxClientsIdLength
@@ -111,8 +127,10 @@ export class Aedes extends EventEmitter {
     this.trustProxy = opts.trustProxy
     this.trustedProxies = opts.trustedProxies
 
-    this.clients = {}
-    this.brokers = {}
+    // GHSA-52qw-whmv-87c5: keyed by Client ID / broker id from the wire, so an
+    // inherited name ('constructor', '__proto__', ...) must read back as absent
+    this.clients = Object.create(null)
+    this.brokers = Object.create(null)
     // MQTT 5.0: pending session-expiry timers, keyed by clientId. A timer is
     // armed when a client with a finite, non-zero Session Expiry Interval
     // disconnects, and cleared if it reconnects before the timer fires.
@@ -412,6 +430,10 @@ export class Aedes extends EventEmitter {
     const that = this
     const onErr = (err) => that.emit('error', err)
     this.persistence.cleanSubscriptions(client).then(noop, onErr)
+    // an expired session's QoS 2 dedup entries would otherwise stay forever (GHSA-p8r9)
+    if (typeof this.persistence.cleanIncoming === 'function') {
+      this.persistence.cleanIncoming(client).then(noop, onErr)
+    }
     this.persistence.delWill({ id: client.id, brokerId: this.id }).then(noop, onErr)
     client.emptyOutgoingQueue(noop)
   }
@@ -643,13 +665,3 @@ class PublishState {
     this.packet = packet
   }
 }
-
-function warnMigrate () {
-  throw new Error(
-    ` Aedes default export has been removed.
- Use 'const aedes = await Aedes.createBroker()' instead.
- See: https://github.com/moscajs/aedes/docs/MIGRATION.MD
- `)
-}
-
-export default warnMigrate

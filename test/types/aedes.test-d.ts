@@ -116,6 +116,7 @@ expectType<Aedes>(new Aedes({ responseInformation: 'resp/base' }))
 expectType<Aedes>(new Aedes({ responseInformation: null }))
 
 expectType<Readonly<Brokers>>(broker.brokers)
+expectType<number>(broker.brokers['broker-id'])
 
 expectType<Aedes>(broker.on('closed', () => {}))
 expectType<Aedes>(broker.on('client', (client: Client) => {}))
@@ -238,6 +239,8 @@ expectType<void>(
 expectType<void>(client.unsubscribe({} as Subscription))
 expectType<void>(client.unsubscribe([] as Subscription[]))
 expectType<void>(client.unsubscribe({} as UnsubscribePacket))
+expectType<void>(client.unsubscribe('topic'))
+expectType<void>(client.unsubscribe(['topic']))
 
 expectType<void>(client.emptyOutgoingQueue())
 expectType<void>(client.emptyOutgoingQueue(() => {}))

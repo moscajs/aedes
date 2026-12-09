@@ -7,9 +7,12 @@ import {
   createPubSub,
   delay,
   nextPacket,
+  nextPacketWithTimeOut,
   publish,
   setup,
   subscribe,
+  subscribeMultiple,
+  withTimeout,
 } from './helper.js'
 import { Aedes } from '../aedes.js'
 
@@ -369,6 +372,233 @@ test('restore multiple QoS 1 subscriptions not clean w/ authorizeSubscribe', asy
   t.assert.ok((packet.messageId !== 48), 'messageId must differ')
   delete packet.messageId
   t.assert.deepEqual(structuredClone(packet), expected, 'packet must match')
+})
+
+// aedes sends the QoS 1 PUBACK before it finishes the offline enqueue; the
+// broker 'publish' event fires after enqueueOffline
+function published (broker, topic) {
+  return new Promise(resolve => {
+    function onPublish (packet) {
+      if (packet.topic !== topic) return
+      broker.off('publish', onPublish)
+      resolve()
+    }
+    broker.on('publish', onPublish)
+  })
+}
+
+test('does not buffer nor deliver offline QoS 1 for a denied filter in a mixed SUBSCRIBE (GHSA-mc7q-4fqm-xcc7)', async (t) => {
+  const opts = { clean: false, clientId: 'abcde' }
+  const allowedTopic = 'a/public'
+  const deniedTopic = 'b/secret'
+  const { broker, publisher, subscriber } = await createPubSub(t, {
+    subscriber: opts
+  })
+
+  broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic === deniedTopic) {
+      return cb(null, null)
+    }
+    return cb(null, sub)
+  }
+
+  await subscribeMultiple(t, subscriber, [
+    { topic: allowedTopic, qos: 1 },
+    { topic: deniedTopic, qos: 1 }
+  ], [1, 128])
+
+  const stored = await broker.persistence.subscriptionsByClient({ id: 'abcde' })
+  t.assert.deepEqual(
+    stored.map(s => ({ topic: s.topic, qos: s.qos })),
+    [{ topic: allowedTopic, qos: 1 }],
+    'denied filter must not persist'
+  )
+  const deniedMatched = await broker.persistence.subscriptionsByTopic(deniedTopic)
+  t.assert.deepEqual(deniedMatched, [], 'denied filter must not be in the offline matcher')
+
+  subscriber.inStream.end()
+  await delay(50)
+
+  const allowedProcessed = published(broker, allowedTopic)
+  const deniedProcessed = published(broker, deniedTopic)
+  await publish(t, publisher, {
+    cmd: 'publish',
+    topic: allowedTopic,
+    payload: 'allowed-payload',
+    qos: 1,
+    messageId: 42
+  })
+  await publish(t, publisher, {
+    cmd: 'publish',
+    topic: deniedTopic,
+    payload: 'secret-payload',
+    qos: 1,
+    messageId: 43
+  })
+  await allowedProcessed
+  await deniedProcessed
+
+  const outgoing = await broker.persistence.outgoingStream({ id: 'abcde' }).toArray()
+  t.assert.deepEqual(
+    outgoing.map(p => ({ topic: p.topic, payload: p.payload.toString() })),
+    [{ topic: allowedTopic, payload: 'allowed-payload' }],
+    'denied topic must not be queued offline'
+  )
+
+  const subscriber2 = setup(broker)
+  const connack = await connect(subscriber2, { connect: opts })
+  t.assert.equal(connack.sessionPresent, true, 'session present is set to true')
+
+  const packet = await nextPacket(subscriber2)
+  t.assert.equal(packet.topic, allowedTopic, 'allowed topic must be delivered')
+  t.assert.equal(packet.payload.toString(), 'allowed-payload', 'allowed payload must be delivered')
+  subscriber2.inStream.write({ cmd: 'puback', messageId: packet.messageId })
+
+  await checkNoPacket(t, subscriber2, 10)
+})
+
+test('denial on session restore removes the stored filter', async (t) => {
+  const opts = { clean: false, clientId: 'abcde' }
+  const { broker, publisher, subscriber } = await createPubSub(t, {
+    subscriber: opts
+  })
+
+  await subscribe(t, subscriber, 'hello', 1)
+  await subscribe(t, subscriber, 'kept', 1)
+  subscriber.inStream.end()
+  await delay(50)
+
+  // the grant on 'hello' is revoked while the client is offline
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, sub.topic === 'hello' ? null : sub)
+  const subscriber2 = setup(broker)
+  const connack = await connect(subscriber2, { connect: opts })
+  t.assert.equal(connack.sessionPresent, true, 'session present is set to true')
+
+  const stored = await broker.persistence.subscriptionsByClient({ id: 'abcde' })
+  t.assert.deepEqual(stored.map(s => s.topic), ['kept'], 'only the denied filter must leave the store')
+
+  // disconnect again: only the granted filter may queue offline
+  subscriber2.inStream.end()
+  await delay(50)
+  for (const [topic, messageId] of [['hello', 42], ['kept', 43]]) {
+    const processed = published(broker, topic)
+    await publish(t, publisher, { cmd: 'publish', topic, payload: 'world', qos: 1, messageId })
+    await processed
+  }
+  const outgoing = await broker.persistence.outgoingStream({ id: 'abcde' }).toArray()
+  t.assert.deepEqual(outgoing.map(p => p.topic), ['kept'], 'revoked filter must not queue offline')
+})
+
+test('a denied re-SUBSCRIBE leaves the held filter intact', async (t) => {
+  const { broker, publisher, subscriber } = await createPubSub(t, {
+    subscriber: { clean: false, clientId: 'abcde' }
+  })
+
+  await subscribe(t, subscriber, 'hello', 1)
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, null)
+  await subscribeMultiple(t, subscriber, [{ topic: 'hello', qos: 1 }], [128])
+
+  const stored = await broker.persistence.subscriptionsByClient({ id: 'abcde' })
+  t.assert.deepEqual(stored.map(s => s.topic), ['hello'], 'the held filter stays stored')
+
+  await publish(t, publisher, { cmd: 'publish', topic: 'hello', payload: 'world', qos: 0 })
+  const packet = await nextPacketWithTimeOut(subscriber, 1000)
+  t.assert.equal(packet?.topic, 'hello', 'the live subscription keeps delivering')
+})
+
+test('an in-flight message for a filter denied on restore is still re-sent [MQTT-4.4.0-1]', async (t) => {
+  const opts = { clean: false, clientId: 'abcde' }
+  const { broker, publisher, subscriber } = await createPubSub(t, {
+    subscriber: opts
+  })
+
+  await subscribe(t, subscriber, 'hello', 1)
+  await publish(t, publisher, { cmd: 'publish', topic: 'hello', payload: 'world', qos: 1, messageId: 42 })
+  const sent = await nextPacket(subscriber)
+  subscriber.inStream.end()
+  await delay(50)
+
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, null)
+  const subscriber2 = setup(broker)
+  await connect(subscriber2, { connect: opts })
+  const packet = await nextPacketWithTimeOut(subscriber2, 1000)
+  t.assert.equal(packet?.messageId, sent.messageId, 'the unacked PUBLISH is re-sent')
+})
+
+test('a PUBREL survives a restore denial [MQTT-4.4.0-1]', async (t) => {
+  const opts = { clean: false, clientId: 'abcde' }
+  const { broker, publisher, subscriber } = await createPubSub(t, {
+    subscriber: opts
+  })
+
+  await subscribe(t, subscriber, 'hello', 2)
+  await publish(t, publisher, { cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, messageId: 42 })
+  const sent = await nextPacket(subscriber)
+  subscriber.inStream.write({ cmd: 'pubrec', messageId: sent.messageId })
+  const pubrel = await nextPacket(subscriber)
+  t.assert.equal(pubrel.cmd, 'pubrel')
+  subscriber.inStream.end()
+  await delay(50)
+
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, null)
+  const subscriber2 = setup(broker)
+  await connect(subscriber2, { connect: opts })
+  const packet = await nextPacketWithTimeOut(subscriber2, 1000)
+  t.assert.equal(packet?.cmd, 'pubrel', 'the PUBREL is re-sent')
+  t.assert.equal(packet?.messageId, sent.messageId)
+})
+
+test('a store error while removing a filter denied on restore fails the CONNECT', async (t) => {
+  const opts = { clean: false, clientId: 'abcde' }
+  const { broker, subscriber } = await createPubSub(t, {
+    subscriber: opts
+  })
+
+  await subscribe(t, subscriber, 'hello', 1)
+  subscriber.inStream.end()
+  await delay(50)
+
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, null)
+  broker.persistence.removeSubscriptions = async () => {
+    throw new Error('store down')
+  }
+  const clientError = withTimeout(once(broker, 'clientError'), 1000, [])
+  const subscriber2 = setup(broker)
+  await connect(subscriber2, { connect: opts, noWait: true })
+  const [, err] = await clientError
+  t.assert.equal(err?.message, 'store down', 'store error must reach clientError')
+})
+
+test('stores the topic and qos the authorizer granted', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'abcde' } })
+  s.broker.authorizeSubscribe = (client, sub, cb) => {
+    sub.topic = 'foo'
+    sub.qos = 1
+    cb(null, sub)
+  }
+
+  await new Promise((resolve, reject) => {
+    s.client.subscribe({ topic: 'bbb', qos: 0 }, err => err ? reject(err) : resolve())
+  })
+
+  const stored = await s.broker.persistence.subscriptionsByClient({ id: 'abcde' })
+  t.assert.deepEqual(stored.map(({ topic, qos }) => ({ topic, qos })), [{ topic: 'foo', qos: 1 }])
+})
+
+test('stores the requested rh, rap and nl when the authorizer returns a new object', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false, clientId: 'abcde' } })
+  s.broker.authorizeSubscribe = (client, sub, cb) => cb(null, { topic: sub.topic, qos: sub.qos })
+
+  await new Promise((resolve, reject) => {
+    s.client.subscribe({ topic: 'hello', qos: 1, rh: 1, rap: true, nl: true }, err => err ? reject(err) : resolve())
+  })
+
+  const stored = await s.broker.persistence.subscriptionsByClient({ id: 'abcde' })
+  t.assert.deepEqual(
+    stored.map(({ topic, qos, rh, rap, nl }) => ({ topic, qos, rh, rap, nl })),
+    [{ topic: 'hello', qos: 1, rh: 1, rap: true, nl: true }],
+    'stored options must match the live subscription'
+  )
 })
 
 test('remove stored subscriptions if connected with clean=true', async (t) => {
