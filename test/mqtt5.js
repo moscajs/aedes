@@ -1916,7 +1916,7 @@ test('MQTT 5.0 Clean Start discards the inbound QoS 2 dedup store of a stored se
 
 // [GHSA-7rcr-g932-x8pv] a refused $share filter is never stored, so it must not use up a maxSubscriptions slot
 test('MQTT 5.0 a refused shared subscription does not count against maxSubscriptions', async (t) => {
-  t.plan(3)
+  t.plan(4)
   const { port } = await createServerAndConnect(t, { brokerOptions: { maxSubscriptions: 1 } })
   const c = rawClient(t, port)
 
@@ -1925,10 +1925,12 @@ test('MQTT 5.0 a refused shared subscription does not count against maxSubscript
   c.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: '$share/g/a', qos: 0 }, { topic: 'b', qos: 0 }] })
   t.assert.deepEqual((await c.next()).granted, [0x9E, 0], '0x9E for $share, b granted')
   c.send({ cmd: 'subscribe', messageId: 2, subscriptions: [{ topic: 'c', qos: 0 }] })
-  t.assert.deepEqual((await c.next()).granted, [0x80], 'the one slot is taken by b')
+  const suback = await c.next()
+  t.assert.deepEqual(suback.granted, [0x97], 'the one slot is taken by b')
+  t.assert.equal(suback.properties?.reasonString, 'subscription quota exceeded')
 })
 
-test('MQTT 5.0 SUBSCRIBE over maxSubscriptions mixes 0x80 and 0x9E per filter', async (t) => {
+test('MQTT 5.0 SUBSCRIBE over maxSubscriptions mixes 0x97 and 0x9E per filter', async (t) => {
   t.plan(3)
   const { port } = await createServerAndConnect(t, { brokerOptions: { maxSubscriptions: 1 } })
   const c = rawClient(t, port)
@@ -1936,7 +1938,7 @@ test('MQTT 5.0 SUBSCRIBE over maxSubscriptions mixes 0x80 and 0x9E per filter', 
   c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'cap-mix', keepalive: 0 })
   t.assert.equal((await c.next()).cmd, 'connack')
   c.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'a', qos: 0 }, { topic: 'b', qos: 0 }, { topic: '$share/g/c', qos: 0 }] })
-  t.assert.deepEqual((await c.next()).granted, [0, 0x80, 0x9E])
+  t.assert.deepEqual((await c.next()).granted, [0, 0x97, 0x9E])
   c.send({ cmd: 'subscribe', messageId: 2, subscriptions: [{ topic: 'a', qos: 1 }] })
   t.assert.deepEqual((await c.next()).granted, [1], 'a held filter can still be resubscribed at the cap')
 })
