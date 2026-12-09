@@ -1574,6 +1574,25 @@ test('MQTT 5.0 oversized frame is rejected from its declared length before full 
   t.assert.equal(packet.reasonCode, 0x95, 'rejected with 0x95 from the declared length')
 })
 
+test('MQTT 5.0 a violation after a server DISCONNECT closes without a second report', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t, { brokerOptions: { maximumPacketSize: 50 } })
+  const c = rawClient(t, port)
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'after-disc', keepalive: 0 })
+  await c.next()
+  const client = broker.clients['after-disc']
+  // as if a DISCONNECT (e.g. 0x8E) were still waiting on drain
+  client._disconnectSent = true
+  let errors = 0
+  broker.on('clientError', () => { errors++ })
+  // PUBLISH header declaring 200 bytes, over maximumPacketSize
+  c.raw.write(Buffer.from([0x30, 0xC8, 0x01, 0x00, 0x03]))
+  await c.closed
+  t.assert.equal(errors, 0, 'no clientError for a client already sent DISCONNECT')
+  t.assert.equal(client.disconnectReasonCode, null, 'reason code not overwritten')
+  t.assert.ok(client._rejecting, 'reading stopped')
+})
+
 test('MQTT 5.0 Retain Handling 2 does not send retained on subscribe', async (t) => {
   t.plan(1)
   const { connect } = await createServerAndConnect(t)
