@@ -1,6 +1,12 @@
 # Migration
 
-## Subscription cap (GHSA-7rcr-g932-x8pv)
+## Upgrading to 1.3.0
+
+Version 1.3.0 fixes three security advisories. No API is removed; the notes
+below list behaviour that plugins, monitoring and custom persistences may
+notice.
+
+### Subscription cap (GHSA-7rcr-g932-x8pv)
 
 The release that fixes GHSA-7rcr-g932-x8pv adds the `maxSubscriptions` option.
 It defaults to `0` (unlimited), so the cap is off until you set it. Set it to
@@ -21,10 +27,48 @@ Independently of the option, `$SYS/<aedes.id>/new/subscribes` now lists only
 the subscriptions a `SUBSCRIBE` created or changed, and is not published when
 there are none (a replayed `SUBSCRIBE`, or one where every filter was refused).
 
-## Denied subscriptions are not stored (GHSA-mc7q-4fqm-xcc7)
+### Denied subscriptions are not stored (GHSA-mc7q-4fqm-xcc7)
 
 Filters denied by `authorizeSubscribe` are no longer stored in the persistence,
 and a stored filter denied when a session is restored is removed from it.
+
+### UNSUBSCRIBE handling and per-client order (GHSA-c2x5-2w4r-hm72)
+
+What an `UNSUBSCRIBE` reports and stores:
+
+- Before: the `unsubscribe` event and `$SYS/<aedes.id>/new/unsubscribes`
+  carried the requested filters as sent, including ones the client did not
+  hold, and `persistence.removeSubscriptions` got the same list on a
+  `clean: false` session.
+- After: both list only the filters the client held and that were removed,
+  once each, and neither fires when nothing matched. The store gets only those
+  filters and is not called when there are none. This also applies to
+  server-side `client.unsubscribe()`. The `subscribe` event is unchanged.
+
+A custom persistence no longer receives filters the client does not hold. As a
+consequence, a stored filter that is not live, for example one left
+by a server-side `client.unsubscribe()` without a `messageId`, is no longer
+removed by the client's own `UNSUBSCRIBE`; remove it with
+`persistence.removeSubscriptions` or a clean session.
+
+How a client's `SUBSCRIBE` and `UNSUBSCRIBE` are processed:
+
+- Before: the packets of one read were handled concurrently, so a later
+  `UNSUBSCRIBE` could take effect before an earlier `SUBSCRIBE` of the same
+  filter. A server-side `client.unsubscribe()` after the client had closed
+  reported success, and a `client.subscribe()` after close never called back.
+- After: they take effect one at a time, in arrival order, as in Mosquitto,
+  EMQX and VerneMQ, together with server-side `client.subscribe()` and
+  `client.unsubscribe()` calls for that client. A slow `authorizeSubscribe` or
+  persistence write therefore delays packets from that client's later reads,
+  including `PUBLISH`. When the client disconnects, calls that have not started
+  are dropped and get a `connection closed` error, as do calls made after it. A
+  server-side call's callback now runs after its `subscribe` or `unsubscribe`
+  event; without a callback, an error goes to `clientError`.
+- Do not wait for a `client.subscribe()` or `client.unsubscribe()` callback of
+  the same client from inside `authorizeSubscribe` or a persistence call: the
+  call runs after the current one, so the wait never ends. Calling it without
+  waiting works.
 
 ## From 0.x to 1.x
 
