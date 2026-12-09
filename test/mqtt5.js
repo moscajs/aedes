@@ -1581,7 +1581,7 @@ test('MQTT 5.0 a violation after a server DISCONNECT closes without a second rep
   c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'after-disc', keepalive: 0 })
   await c.next()
   const client = broker.clients['after-disc']
-  // as if a DISCONNECT (e.g. 0x8E) were still waiting on drain
+  // as if a DISCONNECT (e.g. 0x8E) had just been written, its close not yet run
   client._disconnectSent = true
   let errors = 0
   broker.on('clientError', () => { errors++ })
