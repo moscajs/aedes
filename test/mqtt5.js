@@ -1606,6 +1606,8 @@ test('MQTT 5.0 Retain Handling 1 sends retained only for a new subscription', as
   // Re-subscribe (already exists) with rh=1 → no retained re-sent.
   const second = once(sub, 'message').then(() => 'message')
   await sub.subscribeAsync('rh1/topic', { qos: 0, rh: 1 })
+  // [MQTT-3.3.1-10] replacing it with new options is still not a new subscription
+  await sub.subscribeAsync('rh1/topic', { qos: 1, rh: 1 })
   const result = await Promise.race([second, delay(300).then(() => 'timeout')])
   t.assert.equal(result, 'timeout', 're-subscription does not re-send retained')
 })
@@ -1835,23 +1837,62 @@ test('MQTT 5.0 session expiry discards the inbound QoS 2 dedup store', async (t)
   t.assert.ok(true, 'dedup entry removed with the session')
 })
 
-test('MQTT 5.0 a session takeover keeps the inbound QoS 2 dedup store', async (t) => {
+const gone = (broker, id, messageId) => broker.persistence.incomingGetPacket({ id }, { messageId })
+  .then(() => { throw new Error('still stored') }, () => {})
+
+test('MQTT 5.0 a takeover of a persistent session keeps the inbound QoS 2 dedup store', async (t) => {
   t.plan(2)
   const { port, broker } = await createServerAndConnect(t)
   const a = rawClient(t, port)
-  a.send({ cmd: 'connect', protocolVersion: 5, clientId: 'to-q2', clean: true, keepalive: 0 })
+  a.send({ cmd: 'connect', protocolVersion: 5, clientId: 'to-q2', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
   await a.next()
   a.send({ cmd: 'publish', topic: 'q2/to', payload: 'x', qos: 2, messageId: 9 })
   t.assert.equal((await a.next()).cmd, 'pubrec')
 
-  // Clean Start 0 resumes the session; the old connection's close must not wipe it
   const b = rawClient(t, port)
-  b.send({ cmd: 'connect', protocolVersion: 5, clientId: 'to-q2', clean: false, keepalive: 0 })
+  b.send({ cmd: 'connect', protocolVersion: 5, clientId: 'to-q2', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
   await b.next()
   await a.closed
-  await delay(20)
   const stored = await broker.persistence.incomingGetPacket({ id: 'to-q2' }, { messageId: 9 })
   t.assert.equal(stored.messageId, 9, 'dedup entry kept for the resuming connection')
+})
+
+// [GHSA-p8r9-qf8w-p73r] a session that ends with its connection takes its dedup entries with it, takeover or not
+test('MQTT 5.0 a takeover of a session with expiry 0 discards the inbound QoS 2 dedup store', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t)
+  const a = rawClient(t, port)
+  a.send({ cmd: 'connect', protocolVersion: 5, clientId: 'to-q2-0', clean: true, keepalive: 0 })
+  await a.next()
+  a.send({ cmd: 'publish', topic: 'q2/to', payload: 'x', qos: 2, messageId: 9 })
+  t.assert.equal((await a.next()).cmd, 'pubrec')
+
+  const b = rawClient(t, port)
+  b.send({ cmd: 'connect', protocolVersion: 5, clientId: 'to-q2-0', clean: false, keepalive: 0 })
+  t.assert.equal((await b.next()).sessionPresent, false)
+  await a.closed
+  await eventually(() => gone(broker, 'to-q2-0', 9))
+  t.assert.ok(true, 'dedup entry removed with the ended session')
+})
+
+// [GHSA-p8r9-qf8w-p73r] [MQTT-3.1.2-4] Clean Start discards a stored session's dedup entries
+test('MQTT 5.0 Clean Start discards the inbound QoS 2 dedup store of a stored session', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t)
+  const a = rawClient(t, port)
+  a.send({ cmd: 'connect', protocolVersion: 5, clientId: 'cs-q2', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  await a.next()
+  a.send({ cmd: 'publish', topic: 'q2/cs', payload: 'x', qos: 2, messageId: 7 })
+  t.assert.equal((await a.next()).cmd, 'pubrec')
+  a.raw.destroy()
+  await a.closed
+  await broker.persistence.incomingGetPacket({ id: 'cs-q2' }, { messageId: 7 })
+
+  const b = rawClient(t, port)
+  b.send({ cmd: 'connect', protocolVersion: 5, clientId: 'cs-q2', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  t.assert.equal((await b.next()).sessionPresent, false)
+  await eventually(() => gone(broker, 'cs-q2', 7))
+  t.assert.ok(true, 'dedup entry removed by Clean Start')
 })
 
 // [GHSA-7rcr-g932-x8pv] a refused $share filter is never stored, so it must not use up a maxSubscriptions slot
@@ -1921,6 +1962,7 @@ test('MQTT 5.0 resubscribing with only a new Subscription Identifier replaces th
     c.send({ cmd: 'subscribe', messageId, properties: { subscriptionIdentifier }, subscriptions: [{ topic: 'si/t', qos: 0 }] })
     await c.next()
   }
+  await eventually(() => { if (sys.length < 2) throw new Error('waiting for $SYS') })
   await delay(20)
   t.assert.equal(sys.length, 2, 'new and SI-changed subscriptions are reported, the identical one is not')
 

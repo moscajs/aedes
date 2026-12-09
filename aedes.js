@@ -43,7 +43,7 @@ const defaultOptions = {
   // limit (and nothing advertised in CONNACK).
   maximumPacketSize: 0,
   // MQTT 5.0: maximum number of unacknowledged QoS 1/2 PUBLISH a client may
-  // have in flight towards the broker. 0 = not advertised (defaults to 65535).
+  // have in flight towards the broker. 0 = use maxInflightInbound (see constructor).
   receiveMaximum: 0,
   // MQTT 5.0: upper bound (seconds) on the Session Expiry Interval a client may
   // request. A larger requested value (including 0xFFFFFFFF "never") is clamped
