@@ -1747,12 +1747,13 @@ test('MQTT 5.0 CONNECT with Authentication Data but no Method is a Protocol Erro
 
 // [GHSA-5jvp-3p2v-5qgf] v5 clients are told the inbound QoS 2 window and get 0x93 past it
 test('MQTT 5.0 inbound QoS 2 receive window: broker disconnects with 0x93 past maxInflightInbound', async (t) => {
-  t.plan(6)
+  t.plan(8)
   const { port, broker } = await createServerAndConnect(t, { brokerOptions: { maxInflightInbound: 2 } })
   const c = rawClient(t, port)
   const clientError = once(broker, 'clientError')
 
-  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-cap', keepalive: 0 })
+  // persistent session: a clean close would wipe the dedup store and hide what was stored
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-cap', keepalive: 0, properties: { sessionExpiryInterval: 60 } })
   t.assert.equal((await c.next()).properties?.receiveMaximum, 2, 'maxInflightInbound advertised as receiveMaximum')
 
   for (const messageId of [1, 2]) {
@@ -1765,6 +1766,9 @@ test('MQTT 5.0 inbound QoS 2 receive window: broker disconnects with 0x93 past m
   const [, err] = await clientError
   t.assert.match(err.message, /^receiveMaximum exceeded: 2 /, 'clientError names the limit that applied')
   await c.closed
+  for (const messageId of [1, 2]) {
+    t.assert.ok(await broker.persistence.incomingGetPacket({ id: 'rw-cap' }, { messageId }), `message ${messageId} kept for dedup`)
+  }
   await t.assert.rejects(
     broker.persistence.incomingGetPacket({ id: 'rw-cap' }, { messageId: 3 }),
     'over-limit packet was not persisted'
