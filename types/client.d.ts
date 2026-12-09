@@ -33,6 +33,8 @@ export interface Client extends EventEmitter {
   ): void;
   unsubscribe(
     topicObjects:
+    | string
+    | string[]
     | Subscriptions
     | Subscription
     | Subscription[]

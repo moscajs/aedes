@@ -29,11 +29,19 @@ const defaultOptions = {
   // ceiling. Well above what a pipelining publisher reaches, because MQTT
   // 3.1.1 has no way to advertise the window to the client. 0 = unlimited.
   maxInflightInbound: 1000,
+  // Distinct topic filters per client; filters past it get SUBACK 0x80.
+  // 0 = unlimited.
+  maxSubscriptions: 0,
   maxClientsIdLength: 23,
   maxTopicLevels: 100,
   keepaliveLimit: 0
 }
 const version = pkg.version
+
+// a negative, NaN or string value is not a usable bound: take the option's default
+function nonNegativeIntOr (value, fallback) {
+  return Number.isInteger(value) && value >= 0 ? value : fallback
+}
 
 // Hard ceiling for maxTopicLevels: the bundled mqemitter and aedes-persistence
 // build qlobber with its default max_words of 100 and aedes cannot raise it, so
@@ -53,11 +61,8 @@ export class Aedes extends EventEmitter {
     // internal track for last brokerCounter
     this.counter = 0
     this.queueLimit = opts.queueLimit
-    // clamp: a negative/NaN value must not silently disable the bound. Only an
-    // explicit 0 opts out.
-    this.maxInflightInbound = Number.isInteger(opts.maxInflightInbound) && opts.maxInflightInbound >= 0
-      ? opts.maxInflightInbound
-      : defaultOptions.maxInflightInbound
+    this.maxInflightInbound = nonNegativeIntOr(opts.maxInflightInbound, defaultOptions.maxInflightInbound)
+    this.maxSubscriptions = nonNegativeIntOr(opts.maxSubscriptions, defaultOptions.maxSubscriptions)
     this.connectTimeout = opts.connectTimeout
     this.keepaliveLimit = opts.keepaliveLimit
     this.maxClientsIdLength = opts.maxClientsIdLength
