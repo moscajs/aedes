@@ -5,8 +5,8 @@ import Packet from 'aedes-packet'
 import memory from 'aedes-persistence'
 import mqemitter from 'mqemitter'
 import Client from './lib/client.js'
-import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount } from './lib/utils.js'
-import { SESSION_NEVER_EXPIRES, ReasonCodes } from './lib/constants.js'
+import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, cleanIncoming } from './lib/utils.js'
+import { SESSION_NEVER_EXPIRES, RECEIVE_MAXIMUM_DEFAULT, ReasonCodes } from './lib/constants.js'
 import pkg from './package.json' with { type: 'json' }
 
 const defaultOptions = {
@@ -101,7 +101,10 @@ export class Aedes extends EventEmitter {
     this.maxTopicLevels = Math.min(Math.max(opts.maxTopicLevels, 1), MAX_TOPIC_LEVELS)
     this.topicAliasMaximum = opts.topicAliasMaximum
     this.maximumPacketSize = opts.maximumPacketSize
-    this.receiveMaximum = opts.receiveMaximum
+    // v5 clients are told, and held to, the tighter of receiveMaximum and maxInflightInbound (GHSA-5jvp-3p2v-5qgf)
+    const requested = Math.min(nonNegativeIntOr(opts.receiveMaximum, 0), RECEIVE_MAXIMUM_DEFAULT)
+    const cap = Math.min(this.maxInflightInbound, RECEIVE_MAXIMUM_DEFAULT)
+    this.receiveMaximum = cap > 0 && (requested === 0 || requested > cap) ? cap : requested
     this.sessionExpiryIntervalLimit = opts.sessionExpiryIntervalLimit
     this.pendingSessionsLimit = opts.pendingSessionsLimit
     this.responseInformation = opts.responseInformation
@@ -430,9 +433,10 @@ export class Aedes extends EventEmitter {
     const that = this
     const onErr = (err) => that.emit('error', err)
     this.persistence.cleanSubscriptions(client).then(noop, onErr)
-    // an expired session's QoS 2 dedup entries would otherwise stay forever (GHSA-p8r9)
-    if (typeof this.persistence.cleanIncoming === 'function') {
-      this.persistence.cleanIncoming(client).then(noop, onErr)
+    // an expired session's QoS 2 dedup entries would otherwise stay forever (GHSA-p8r9-qf8w-p73r);
+    // a clean one's are already dropped on close (lib/client.js)
+    if (!client.clean) {
+      cleanIncoming(this.persistence, client).then(noop, onErr)
     }
     this.persistence.delWill({ id: client.id, brokerId: this.id }).then(noop, onErr)
     client.emptyOutgoingQueue(noop)

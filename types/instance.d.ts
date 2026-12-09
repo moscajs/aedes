@@ -93,7 +93,7 @@ export interface AedesOptions {
   // MQTT 5.0 broker limits, advertised in CONNACK.
   topicAliasMaximum?: number; // max inbound topic alias; 0 disables (default: 0)
   maximumPacketSize?: number; // max accepted packet size in bytes; 0 = no limit (default: 0)
-  receiveMaximum?: number; // advertised max in-flight QoS 1/2; 0 = not advertised (default: 0)
+  receiveMaximum?: number; // max in-flight QoS 1/2 advertised to v5 clients, capped by maxInflightInbound; enforced for inbound QoS 2 (default: 0 = use maxInflightInbound)
   sessionExpiryIntervalLimit?: number; // clamp (seconds) on requested Session Expiry Interval; 0 = no cap (default: 0)
   pendingSessionsLimit?: number; // cap on pending session-expiry / delayed-will entries; 0 = unlimited (default: 0)
   responseInformation?: string | null | ((client: Client) => string | undefined); // MQTT 5.0 Response Information returned in CONNACK on Request Response Information (null = disabled, the default)

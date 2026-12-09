@@ -45,21 +45,38 @@ async function createServerAndConnect (t, { brokerOptions } = {}) {
   return { broker, server, port, connect }
 }
 
-// Raw v5 client: lets a test withhold PUBREL and read the broker's DISCONNECT off the wire
-function rawV5 (t, port) {
+// Raw client over a real socket: lets a test withhold PUBREL, burst packets in one
+// write and read every packet the broker sends, in order
+function rawClient (t, port, protocolVersion = 5) {
   const raw = createConnection(port, 'localhost')
   t.after(() => raw.destroy())
   raw.on('error', () => {})
-  const parser = createParser({ protocolVersion: 5 })
+  const closed = once(raw, 'close')
+  const parser = createParser({ protocolVersion })
+  const seen = []
   const queue = []
   let waiting = null
   parser.on('packet', (p) => {
+    seen.push(p)
     if (waiting) { waiting(p); waiting = null } else { queue.push(p) }
   })
   raw.on('data', d => parser.parse(d))
   const next = () => queue.length ? Promise.resolve(queue.shift()) : new Promise(resolve => { waiting = resolve })
-  const send = packet => raw.write(generate(packet, { protocolVersion: 5 }))
-  return { raw, next, send }
+  const encode = packet => generate(packet, { protocolVersion })
+  const send = packet => raw.write(encode(packet))
+  return { raw, next, send, encode, seen, closed }
+}
+
+// resolves once check() stops throwing/rejecting, or rejects after ~1s
+async function eventually (check) {
+  for (let i = 0; ; i++) {
+    try {
+      return await check()
+    } catch (err) {
+      if (i >= 100) throw err
+      await delay(10)
+    }
+  }
 }
 
 test('MQTT 5.0 client connects and receives a v5 CONNACK', async (t) => {
@@ -1707,14 +1724,15 @@ test('MQTT 5.0 CONNECT with Authentication Data but no Method is a Protocol Erro
   t.assert.match(err.message, /authentication data/, 'rejected: auth data without method')
 })
 
-// [GHSA-5jvp-3p2v-5qgf] v5 clients get a 0x93 DISCONNECT instead of a dropped socket
+// [GHSA-5jvp-3p2v-5qgf] v5 clients are told the inbound QoS 2 window and get 0x93 past it
 test('MQTT 5.0 inbound QoS 2 receive window: broker disconnects with 0x93 past maxInflightInbound', async (t) => {
-  t.plan(5)
+  t.plan(6)
   const { port, broker } = await createServerAndConnect(t, { brokerOptions: { maxInflightInbound: 2 } })
-  const c = rawV5(t, port)
+  const c = rawClient(t, port)
+  const clientError = once(broker, 'clientError')
 
   c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-cap', keepalive: 0 })
-  t.assert.equal((await c.next()).cmd, 'connack')
+  t.assert.equal((await c.next()).properties?.receiveMaximum, 2, 'maxInflightInbound advertised as receiveMaximum')
 
   for (const messageId of [1, 2]) {
     c.send({ cmd: 'publish', topic: 'q2/win', payload: 'x', qos: 2, messageId })
@@ -1723,6 +1741,9 @@ test('MQTT 5.0 inbound QoS 2 receive window: broker disconnects with 0x93 past m
 
   c.send({ cmd: 'publish', topic: 'q2/win', payload: 'x', qos: 2, messageId: 3 })
   t.assert.equal((await c.next()).reasonCode, 0x93, '0x93 Receive Maximum exceeded')
+  const [, err] = await clientError
+  t.assert.match(err.message, /^receiveMaximum exceeded: 2 /, 'clientError names the limit that applied')
+  await c.closed
   await t.assert.rejects(
     broker.persistence.incomingGetPacket({ id: 'rw-cap' }, { messageId: 3 }),
     'over-limit packet was not persisted'
@@ -1732,7 +1753,7 @@ test('MQTT 5.0 inbound QoS 2 receive window: broker disconnects with 0x93 past m
 test('MQTT 5.0 inbound QoS 2 receive window: advertised receiveMaximum governs over maxInflightInbound', async (t) => {
   t.plan(3)
   const { port } = await createServerAndConnect(t, { brokerOptions: { receiveMaximum: 1, maxInflightInbound: 100 } })
-  const c = rawV5(t, port)
+  const c = rawClient(t, port)
 
   c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-rm', keepalive: 0 })
   t.assert.equal((await c.next()).properties?.receiveMaximum, 1, 'broker advertised receiveMaximum=1')
@@ -1744,11 +1765,62 @@ test('MQTT 5.0 inbound QoS 2 receive window: advertised receiveMaximum governs o
   t.assert.equal((await c.next()).reasonCode, 0x93, 'second in-flight exceeds advertised receiveMaximum=1')
 })
 
+test('MQTT 5.0 receiveMaximum cannot lift the maxInflightInbound cap', async (t) => {
+  t.plan(2)
+  const capped = await createServerAndConnect(t, { brokerOptions: { receiveMaximum: 65535, maxInflightInbound: 2 } })
+  const c = rawClient(t, capped.port)
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-max', keepalive: 0 })
+  t.assert.equal((await c.next()).properties?.receiveMaximum, 2, 'advertised value capped to maxInflightInbound')
+
+  const open = await createServerAndConnect(t, { brokerOptions: { receiveMaximum: 0, maxInflightInbound: 0 } })
+  const d = rawClient(t, open.port)
+  d.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-none', keepalive: 0 })
+  t.assert.equal((await d.next()).properties?.receiveMaximum, undefined, 'nothing advertised when both are 0')
+})
+
+test('MQTT 5.0 inbound QoS 2 receive window: a burst past the limit is rejected once', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t, { brokerOptions: { maxInflightInbound: 1 } })
+  const c = rawClient(t, port)
+  const errors = []
+  broker.on('clientError', (_, err) => errors.push(err))
+
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-burst', keepalive: 0 })
+  await c.next()
+  // one TCP write: the parser hands all four to the broker before close() runs
+  c.raw.write(Buffer.concat([1, 2, 3, 4].map(messageId =>
+    c.encode({ cmd: 'publish', topic: 'q2/burst', payload: 'x', qos: 2, messageId }))))
+  await c.closed
+
+  const cmds = c.seen.map(p => p.cmd)
+  t.assert.equal(cmds.filter(cmd => cmd === 'disconnect').length, 1, 'one DISCONNECT')
+  t.assert.equal(cmds.at(-1), 'disconnect', 'nothing is sent after the DISCONNECT [MQTT-3.14.4-1]')
+  t.assert.equal(errors.length, 1, 'one clientError')
+})
+
+test('MQTT 3.1.1 clients ignore receiveMaximum and keep the maxInflightInbound drop', async (t) => {
+  t.plan(5)
+  const { port, broker } = await createServerAndConnect(t, { brokerOptions: { receiveMaximum: 1, maxInflightInbound: 3 } })
+  const c = rawClient(t, port, 4)
+  const clientError = once(broker, 'clientError')
+
+  c.send({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId: 'rw-v4', clean: true, keepalive: 0 })
+  t.assert.equal((await c.next()).cmd, 'connack')
+  for (const messageId of [1, 2, 3]) {
+    c.send({ cmd: 'publish', topic: 'q2/v4', payload: 'x', qos: 2, messageId })
+    t.assert.equal((await c.next()).cmd, 'pubrec', `pubrec for message ${messageId}`)
+  }
+  c.send({ cmd: 'publish', topic: 'q2/v4', payload: 'x', qos: 2, messageId: 4 })
+  const [, err] = await clientError
+  t.assert.match(err.message, /^maxInflightInbound exceeded: 3 /, 'v3 error text unchanged from 2.0.0')
+  await c.closed
+})
+
 // [GHSA-p8r9-qf8w-p73r] an expired v5 session must not leave its QoS 2 dedup entries behind
 test('MQTT 5.0 session expiry discards the inbound QoS 2 dedup store', async (t) => {
   t.plan(3)
   const { port, broker } = await createServerAndConnect(t)
-  const c = rawV5(t, port)
+  const c = rawClient(t, port)
 
   c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'exp-q2', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 1 } })
   t.assert.equal((await c.next()).cmd, 'connack')
@@ -1758,21 +1830,126 @@ test('MQTT 5.0 session expiry discards the inbound QoS 2 dedup store', async (t)
   const expired = once(broker, 'sessionExpired')
   c.raw.destroy()
   await expired
+  await eventually(() => broker.persistence.incomingGetPacket({ id: 'exp-q2' }, { messageId: 7 })
+    .then(() => { throw new Error('still stored') }, () => {}))
+  t.assert.ok(true, 'dedup entry removed with the session')
+})
+
+test('MQTT 5.0 a session takeover keeps the inbound QoS 2 dedup store', async (t) => {
+  t.plan(2)
+  const { port, broker } = await createServerAndConnect(t)
+  const a = rawClient(t, port)
+  a.send({ cmd: 'connect', protocolVersion: 5, clientId: 'to-q2', clean: true, keepalive: 0 })
+  await a.next()
+  a.send({ cmd: 'publish', topic: 'q2/to', payload: 'x', qos: 2, messageId: 9 })
+  t.assert.equal((await a.next()).cmd, 'pubrec')
+
+  // Clean Start 0 resumes the session; the old connection's close must not wipe it
+  const b = rawClient(t, port)
+  b.send({ cmd: 'connect', protocolVersion: 5, clientId: 'to-q2', clean: false, keepalive: 0 })
+  await b.next()
+  await a.closed
   await delay(20)
-  await t.assert.rejects(
-    broker.persistence.incomingGetPacket({ id: 'exp-q2' }, { messageId: 7 }),
-    'dedup entry removed with the session'
-  )
+  const stored = await broker.persistence.incomingGetPacket({ id: 'to-q2' }, { messageId: 9 })
+  t.assert.equal(stored.messageId, 9, 'dedup entry kept for the resuming connection')
 })
 
 // [GHSA-7rcr-g932-x8pv] a refused $share filter is never stored, so it must not use up a maxSubscriptions slot
 test('MQTT 5.0 a refused shared subscription does not count against maxSubscriptions', async (t) => {
-  t.plan(2)
+  t.plan(3)
   const { port } = await createServerAndConnect(t, { brokerOptions: { maxSubscriptions: 1 } })
-  const c = rawV5(t, port)
+  const c = rawClient(t, port)
 
   c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'share-cap', keepalive: 0 })
   t.assert.equal((await c.next()).cmd, 'connack')
   c.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: '$share/g/a', qos: 0 }, { topic: 'b', qos: 0 }] })
   t.assert.deepEqual((await c.next()).granted, [0x9E, 0], '0x9E for $share, b granted')
+  c.send({ cmd: 'subscribe', messageId: 2, subscriptions: [{ topic: 'c', qos: 0 }] })
+  t.assert.deepEqual((await c.next()).granted, [0x80], 'the one slot is taken by b')
+})
+
+test('MQTT 5.0 SUBSCRIBE over maxSubscriptions mixes 0x80 and 0x9E per filter', async (t) => {
+  t.plan(3)
+  const { port } = await createServerAndConnect(t, { brokerOptions: { maxSubscriptions: 1 } })
+  const c = rawClient(t, port)
+
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'cap-mix', keepalive: 0 })
+  t.assert.equal((await c.next()).cmd, 'connack')
+  c.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'a', qos: 0 }, { topic: 'b', qos: 0 }, { topic: '$share/g/c', qos: 0 }] })
+  t.assert.deepEqual((await c.next()).granted, [0, 0x80, 0x9E])
+  c.send({ cmd: 'subscribe', messageId: 2, subscriptions: [{ topic: 'a', qos: 1 }] })
+  t.assert.deepEqual((await c.next()).granted, [1], 'a held filter can still be resubscribed at the cap')
+})
+
+// [GHSA-c2x5-2w4r-hm72] v5 UNSUBACK codes next to main's held-filters-only reporting
+test('MQTT 5.0 UNSUBSCRIBE reports per-filter codes and only removes held filters', async (t) => {
+  t.plan(4)
+  const { port, broker } = await createServerAndConnect(t)
+  const c = rawClient(t, port)
+
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'unsub-mix', keepalive: 0 })
+  await c.next()
+  c.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'u/a', qos: 0 }] })
+  await c.next()
+
+  const unsubscribed = once(broker, 'unsubscribe')
+  c.send({ cmd: 'unsubscribe', messageId: 2, unsubscriptions: ['u/a', 'u/b', 'u/a'] })
+  const unsuback = await c.next()
+  t.assert.equal(unsuback.cmd, 'unsuback')
+  t.assert.deepEqual(unsuback.granted, [0x00, 0x11, 0x00], 'held, never held, held (repeated)')
+  const [removed] = await unsubscribed
+  t.assert.deepEqual(removed, ['u/a'], 'only the held filter is reported, once')
+
+  broker.publish({ topic: 'u/a', payload: Buffer.from('x'), qos: 0 }, () => {})
+  await delay(50)
+  t.assert.equal(c.seen.filter(p => p.cmd === 'publish').length, 0, 'nothing delivered after unsubscribe')
+})
+
+test('MQTT 5.0 resubscribing with only a new Subscription Identifier replaces the subscription', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t)
+  const sys = []
+  await new Promise(resolve => broker.subscribe(`$SYS/${broker.id}/new/subscribes`, (packet, cb) => {
+    sys.push(JSON.parse(packet.payload))
+    cb()
+  }, resolve))
+  const c = rawClient(t, port)
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'si-resub', keepalive: 0 })
+  await c.next()
+
+  for (const [messageId, subscriptionIdentifier] of [[1, 1], [2, 2], [3, 2]]) {
+    c.send({ cmd: 'subscribe', messageId, properties: { subscriptionIdentifier }, subscriptions: [{ topic: 'si/t', qos: 0 }] })
+    await c.next()
+  }
+  await delay(20)
+  t.assert.equal(sys.length, 2, 'new and SI-changed subscriptions are reported, the identical one is not')
+
+  broker.publish({ topic: 'si/t', payload: Buffer.from('x'), qos: 0 }, () => {})
+  const delivered = await c.next()
+  t.assert.equal(delivered.cmd, 'publish')
+  t.assert.equal(delivered.properties?.subscriptionIdentifier, 2, 'the new identifier is echoed')
+})
+
+// [GHSA-mc7q-4fqm-xcc7] a stored $share filter refused on a v5 restore must leave the store
+test('MQTT 5.0 restoring a stored $share filter removes it from persistence', async (t) => {
+  t.plan(2)
+  const { port, broker } = await createServerAndConnect(t)
+  const v4 = rawClient(t, port, 4)
+  v4.send({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId: 'share-restore', clean: false, keepalive: 0 })
+  await v4.next()
+  // v3.1.1 has no shared subscriptions: the filter is stored literally
+  v4.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: '$share/g/x', qos: 1 }] })
+  await v4.next()
+  const topics = async () => (await broker.persistence.subscriptionsByClient({ id: 'share-restore' })).map(s => s.topic)
+  t.assert.deepEqual(await topics(), ['$share/g/x'])
+  v4.raw.destroy()
+  await v4.closed
+
+  const v5 = rawClient(t, port)
+  v5.send({ cmd: 'connect', protocolVersion: 5, clientId: 'share-restore', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  await v5.next()
+  await eventually(async () => {
+    if ((await topics()).length) throw new Error('still stored')
+  })
+  t.assert.ok(true, 'refused $share filter left the store')
 })
