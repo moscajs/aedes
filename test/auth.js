@@ -450,6 +450,90 @@ test('authorize subscribe multiple different topics', async (t) => {
   await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'foo', qos: 0 }], [0, 0])
 })
 
+// [#1182] authorizeSubscribe is documented to rewrite the subscription in place
+// (docs/Aedes.md, "the server gives an option to change the subscription
+// on-the-fly"). _dedupe hands out the payload object itself, so a repeated filter
+// and the entry that gets installed are the same object: the rewrite moves both,
+// and the SUBACK must still answer every filter without dropping the connection.
+test('authorize subscribe rewrites a repeated topic in place', async (t) => {
+  t.plan(6)
+
+  const s = await createAndConnect(t)
+
+  s.broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic === 'bbb') {
+      sub.topic = 'foo'
+      sub.qos = 1
+    }
+    cb(null, sub)
+  }
+
+  await subscribeMultiple(t, s, [{ topic: 'bbb', qos: 1 }, { topic: 'bbb', qos: 1 }], [1, 1])
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['foo'], 'installed once, under the rewritten topic')
+  t.assert.equal(s.client.subscriptions.foo.qos, 1)
+
+  s.inStream.write({ cmd: 'pingreq' })
+  const packet = await nextPacket(s)
+  t.assert.equal(packet.cmd, 'pingresp', 'the connection is still up')
+})
+
+test('authorize subscribe rewrite of a repeated topic keeps a sibling filter aligned', async (t) => {
+  t.plan(7)
+
+  const s = await createAndConnect(t)
+
+  s.broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic === 'bbb') {
+      sub.topic = 'foo'
+      sub.qos = 1
+    }
+    cb(null, sub)
+  }
+
+  await subscribeMultiple(t, s, [
+    { topic: 'bbb', qos: 1 },
+    { topic: 'other', qos: 0 },
+    { topic: 'other', qos: 0 }
+  ], [1, 0, 0])
+  t.assert.deepEqual(Object.keys(s.client.subscriptions).sort(), ['foo', 'other'])
+  t.assert.equal(s.client.subscriptions.foo.qos, 1)
+  t.assert.equal(s.client.subscriptions.other.qos, 0)
+
+  s.inStream.write({ cmd: 'pingreq' })
+  const packet = await nextPacket(s)
+  t.assert.equal(packet.cmd, 'pingresp', 'the connection is still up')
+})
+
+// the rewritten topic can be a filter this same packet also asks for, and that one
+// can be refused: each payload position must report its own outcome, not the outcome
+// of whichever entry happens to carry the same topic afterwards
+test('authorize subscribe rewrite onto a filter refused in the same packet', async (t) => {
+  t.plan(6)
+
+  const s = await createAndConnect(t)
+
+  s.broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic === 'foo') {
+      return cb(null, null)
+    }
+    sub.topic = 'foo'
+    sub.qos = 1
+    cb(null, sub)
+  }
+
+  await subscribeMultiple(t, s, [
+    { topic: 'bbb', qos: 1 },
+    { topic: 'foo', qos: 0 },
+    { topic: 'foo', qos: 0 }
+  ], [1, 128, 128])
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['foo'])
+  t.assert.equal(s.client.subscriptions.foo.qos, 1)
+
+  s.inStream.write({ cmd: 'pingreq' })
+  const packet = await nextPacket(s)
+  t.assert.equal(packet.cmd, 'pingresp', 'the connection is still up')
+})
+
 test('authorize subscribe from config options', async (t) => {
   t.plan(5)
   const broker = await Aedes.createBroker({

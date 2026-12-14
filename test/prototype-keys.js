@@ -100,7 +100,7 @@ test('prototype-named topic in a multi-subscription SUBSCRIBE survives dedupe', 
 })
 
 test('duplicate prototype-named topic in one SUBSCRIBE keeps the last qos', async (t) => {
-  t.plan(3)
+  t.plan(4)
 
   const s = await createAndConnect(t, { connect: { clientId: 'proto-dedupe-dup' } })
 
@@ -108,6 +108,8 @@ test('duplicate prototype-named topic in one SUBSCRIBE keeps the last qos', asyn
     { topic: 'constructor', qos: 0 },
     { topic: 'constructor', qos: 1 }
   ], [0, 1])
+  // independent install evidence: the codes alone do not show that the last qos won
+  t.assert.equal(s.client.subscriptions.constructor.qos, 1)
 })
 
 // Aedes.clients keyed by clientId: the second connect used to call .close() on

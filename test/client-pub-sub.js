@@ -981,6 +981,31 @@ test('refused duplicate filter reports the failure code at every position', asyn
   t.assert.equal(s.broker.clients['dup-suback-denied'].subscriptions['deny/x'], undefined)
 })
 
+// [#1182] a repeated filter is installed once (last one wins), so the earlier
+// position reports the code of the subscription that was installed, not the QoS it
+// asked for: `[qos2, qos1]` answers `[1, 1]`, not the `[2, 1]` strict sequence
+// semantics would give. Pinned here so the choice is visible and testable.
+test('descending duplicate filter reports the installed code at both positions', async (t) => {
+  t.plan(4)
+
+  const s = await createAndConnect(t, { connect: { clientId: 'dup-suback-desc' } })
+
+  s.inStream.write({
+    cmd: 'subscribe',
+    messageId: 44,
+    subscriptions: [
+      { topic: 'same', qos: 2 },
+      { topic: 'same', qos: 1 }
+    ]
+  })
+
+  const suback = await nextPacket(s)
+  t.assert.equal(suback.cmd, 'suback')
+  t.assert.deepEqual(suback.granted, [1, 1], 'both positions report the installed qos')
+  t.assert.equal(s.client.subscriptions.same.qos, 1, 'last duplicate entry wins')
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['same'], 'installed once')
+})
+
 test('programmatically add custom subscribe', async (t) => {
   t.plan(6)
 
