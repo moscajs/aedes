@@ -929,6 +929,58 @@ test('should not receive a message on negated subscription', async (t) => {
   t.assert.equal(packet, null, 'Packet should not be received')
 })
 
+// [#1182] [MQTT-3.9.3-1] the SUBACK carries one return code per Topic Filter, in
+// the order of the SUBSCRIBE payload: a repeated filter is installed once (the
+// last entry wins, as _dedupe has always done) but must not shrink the SUBACK
+test('duplicate topic filter in one SUBSCRIBE gets one return code per filter', async (t) => {
+  t.plan(5)
+
+  const s = await createAndConnect(t, { connect: { clientId: 'dup-suback' } })
+
+  s.inStream.write({
+    cmd: 'subscribe',
+    messageId: 42,
+    subscriptions: [
+      { topic: 'a/b', qos: 1 },
+      { topic: 'c/d', qos: 0 },
+      { topic: 'a/b', qos: 2 }
+    ]
+  })
+
+  const suback = await nextPacket(s)
+  t.assert.equal(suback.cmd, 'suback')
+  t.assert.deepEqual(suback.granted, [1, 0, 2], 'one code per filter, in order')
+  t.assert.equal(s.client.subscriptions['a/b'].qos, 2, 'last duplicate entry wins')
+  t.assert.equal(s.client.subscriptions['c/d'].qos, 0)
+  t.assert.deepEqual(Object.keys(s.client.subscriptions).sort(), ['a/b', 'c/d'], 'a/b installed once')
+})
+
+// [#1182] a filter refused by authorizeSubscribe is refused at every position it
+// occupies, so a client matching codes to filters by position is never told that
+// a refused subscription was granted
+test('refused duplicate filter reports the failure code at every position', async (t) => {
+  t.plan(4)
+
+  const s = await createAndConnect(t, { connect: { clientId: 'dup-suback-denied' } })
+  s.broker.authorizeSubscribe = (client, sub, callback) => callback(null, sub.topic === 'deny/x' ? null : sub)
+
+  s.inStream.write({
+    cmd: 'subscribe',
+    messageId: 43,
+    subscriptions: [
+      { topic: 'deny/x', qos: 0 },
+      { topic: 'ok/y', qos: 0 },
+      { topic: 'deny/x', qos: 1 }
+    ]
+  })
+
+  const suback = await nextPacket(s)
+  t.assert.equal(suback.cmd, 'suback')
+  t.assert.deepEqual(suback.granted, [128, 0, 128], 'refused at both positions of deny/x')
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['ok/y'], 'only the granted filter is installed')
+  t.assert.equal(s.broker.clients['dup-suback-denied'].subscriptions['deny/x'], undefined)
+})
+
 test('programmatically add custom subscribe', async (t) => {
   t.plan(6)
 

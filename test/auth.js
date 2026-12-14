@@ -405,7 +405,8 @@ test('authorize subscribe multiple same topics with same qos', async (t) => {
     cb(null, sub)
   }
 
-  await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'hello', qos: 0 }], [0])
+  // one return code per filter, both granted [#1182]
+  await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'hello', qos: 0 }], [0, 0])
 })
 
 test('authorize subscribe multiple same topics with different qos', async (t) => {
@@ -421,7 +422,8 @@ test('authorize subscribe multiple same topics with different qos', async (t) =>
     cb(null, sub)
   }
 
-  await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'hello', qos: 1 }], [1])
+  // one return code per filter: each position capped by its own requested qos [#1182]
+  await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'hello', qos: 1 }], [0, 1])
 })
 
 test('authorize subscribe multiple different topics', async (t) => {

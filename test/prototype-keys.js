@@ -107,7 +107,7 @@ test('duplicate prototype-named topic in one SUBSCRIBE keeps the last qos', asyn
   await subscribeMultiple(t, s, [
     { topic: 'constructor', qos: 0 },
     { topic: 'constructor', qos: 1 }
-  ], [1])
+  ], [0, 1])
 })
 
 // Aedes.clients keyed by clientId: the second connect used to call .close() on

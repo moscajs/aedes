@@ -1934,6 +1934,38 @@ test('MQTT 5.0 a refused shared subscription does not count against maxSubscript
   t.assert.equal(suback.properties?.reasonString, 'subscription quota exceeded')
 })
 
+// [#1182] [MQTT-3.9.3-1] the v5 SUBACK carries one reason code per filter, in
+// SUBSCRIBE order; a repeated filter is installed once (last QoS wins) and a
+// refused one is refused at every position
+test('MQTT 5.0 duplicate filter in one SUBSCRIBE gets one reason code per filter', async (t) => {
+  t.plan(6)
+  const { port, broker } = await createServerAndConnect(t)
+  const c = rawClient(t, port)
+
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'dup-suback-v5', clean: true, keepalive: 0 })
+  t.assert.equal((await c.next()).cmd, 'connack')
+  c.send({
+    cmd: 'subscribe',
+    messageId: 1,
+    subscriptions: [{ topic: 'a/b', qos: 1 }, { topic: 'c/d', qos: 0 }, { topic: 'a/b', qos: 2 }]
+  })
+  const suback = await c.next()
+  t.assert.deepEqual(suback.granted, [1, 0, 2], 'one reason code per filter, in order')
+  const subs = broker.clients['dup-suback-v5'].subscriptions
+  t.assert.equal(subs['a/b'].qos, 2, 'last duplicate entry wins')
+  t.assert.equal(subs['c/d'].qos, 0)
+
+  // a filter refused inside the packet (0x9E for $share) is refused everywhere it appears
+  c.send({
+    cmd: 'subscribe',
+    messageId: 2,
+    subscriptions: [{ topic: '$share/g/s', qos: 0 }, { topic: 'e/f', qos: 1 }, { topic: '$share/g/s', qos: 2 }]
+  })
+  const refused = await c.next()
+  t.assert.deepEqual(refused.granted, [0x9E, 1, 0x9E], 'refused at both positions of the $share filter')
+  t.assert.equal(broker.clients['dup-suback-v5'].subscriptions['$share/g/s'], undefined, 'nothing installed for the refused filter')
+})
+
 test('MQTT 5.0 SUBSCRIBE over maxSubscriptions mixes 0x97 and 0x9E per filter', async (t) => {
   t.plan(3)
   const { port } = await createServerAndConnect(t, { brokerOptions: { maxSubscriptions: 1 } })
