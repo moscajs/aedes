@@ -256,7 +256,9 @@ test('maxSubscriptions: a filter repeated in one packet counts once', async (t) 
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
   const same = Array.from({ length: 6 }, () => ({ topic: 'same', qos: 0 }))
 
-  await subscribeMultiple(t, s, same, [0])
+  // one slot used, so every position is granted; one return code per filter [#1182]
+  await subscribeMultiple(t, s, same, [0, 0, 0, 0, 0, 0])
+  t.assert.equal(Object.keys(s.client.subscriptions).length, 1, 'installed once')
 })
 
 // Session restore is not capped, and restored filters count toward the cap.
