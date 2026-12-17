@@ -1018,3 +1018,79 @@ test('subscribe and publish QoS 1 in parallel', async (t) => {
     }
   }
 })
+
+// [MQTT-3.3.1-3] The DUP flag is per-link: an inbound retransmission from the
+// publisher must not reach a subscriber marked as a duplicate on its first
+// delivery. Regression test for the DUP forwarding leak.
+test('inbound DUP=1 is not forwarded as DUP=1 on the first delivery (QoS 1)', async (t) => {
+  t.plan(6) // subscribe() asserts suback/granted/messageId itself
+
+  const { publisher, subscriber } = await createPubSub(t)
+  await subscribe(t, subscriber, 'hello', 1)
+
+  publisher.inStream.write({
+    cmd: 'publish',
+    topic: 'hello',
+    payload: 'world',
+    qos: 1,
+    messageId: 42,
+    dup: true
+  })
+
+  const puback = await nextPacket(publisher)
+  t.assert.equal(puback.cmd, 'puback')
+
+  const packet = await nextPacket(subscriber)
+  t.assert.equal(packet.cmd, 'publish')
+  t.assert.equal(packet.dup, false, 'first delivery must not carry DUP=1')
+})
+
+test('inbound DUP=1 is not forwarded as DUP=1 on the first delivery (QoS 0)', async (t) => {
+  t.plan(5) // subscribe() asserts suback/granted/messageId itself
+
+  const { publisher, subscriber } = await createPubSub(t)
+  await subscribe(t, subscriber, 'hello', 0)
+
+  publisher.inStream.write({
+    cmd: 'publish',
+    topic: 'hello',
+    payload: 'world',
+    qos: 0,
+    dup: true
+  })
+
+  const packet = await nextPacket(subscriber)
+  t.assert.equal(packet.cmd, 'publish')
+  t.assert.equal(packet.dup, false, 'first delivery must not carry DUP=1')
+})
+
+// Same guarantee for the offline queue: a message stored for a disconnected
+// persistent session is still an unacknowledged first delivery, so the inbound
+// DUP flag must not be carried into it either.
+test('inbound DUP=1 is not stored in the offline queue as DUP=1', async (t) => {
+  t.plan(6) // subscribe() asserts suback/granted/messageId itself
+
+  const { publisher, subscriber, broker } = await createPubSub(t, {
+    subscriber: { clean: false, clientId: 'abcde' }
+  })
+  await subscribe(t, subscriber, 'hello', 1)
+  subscriber.inStream.end()
+  await delay(10)
+
+  publisher.inStream.write({
+    cmd: 'publish',
+    topic: 'hello',
+    payload: 'world',
+    qos: 1,
+    messageId: 42,
+    dup: true
+  })
+  const puback = await nextPacket(publisher)
+  t.assert.equal(puback.cmd, 'puback')
+
+  const subscriber2 = setup(broker)
+  await connect(subscriber2, { connect: { clean: false, clientId: 'abcde' } })
+  const packet = await nextPacket(subscriber2)
+  t.assert.equal(packet.cmd, 'publish')
+  t.assert.equal(packet.dup, false, 'queued first delivery must not carry DUP=1')
+})
