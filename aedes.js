@@ -565,6 +565,36 @@ function enqueueOffline (packet, done) {
     .then(subs => enqueuer.done(null, subs), enqueuer.done)
 }
 
+function enqueueByQoS (persistence, subs, packet) {
+  // Offline subscriptions have QoS 1 or 2. Only a QoS 2 publish can
+  // need a downgrade, and the original packet is still used for live delivery.
+  if (packet.qos !== 2 || !subs.some(sub => sub.qos === 1)) {
+    return persistence.outgoingEnqueueCombi(subs, packet)
+  }
+
+  // Overlapping filters can match the same client. Queue one copy at
+  // the highest granted QoS, not one copy in each batch.
+  const byClient = new Map()
+  for (const sub of subs) {
+    const current = byClient.get(sub.clientId)
+    if (!current || sub.qos > current.qos) byClient.set(sub.clientId, sub)
+  }
+
+  const qos1 = []
+  const rest = []
+  for (const sub of byClient.values()) {
+    if (sub.qos === 1) qos1.push(sub)
+    else rest.push(sub)
+  }
+
+  if (!qos1.length) return persistence.outgoingEnqueueCombi(rest, packet)
+  const downgraded = new Packet(packet)
+  downgraded.qos = 1
+  const queued = persistence.outgoingEnqueueCombi(qos1, downgraded)
+  if (!rest.length) return queued
+  return Promise.all([queued, persistence.outgoingEnqueueCombi(rest, packet)])
+}
+
 class DoEnqueues {
   constructor () {
     this.next = null
@@ -597,7 +627,7 @@ class DoEnqueues {
       that.complete = null
       that.topic = null
 
-      broker.persistence.outgoingEnqueueCombi(subs, packet)
+      enqueueByQoS(broker.persistence, subs, packet)
         .then(() => complete(null), complete)
     }
   }
