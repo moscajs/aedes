@@ -1076,7 +1076,7 @@ for (const qos of [1, 2]) {
   })
 }
 
-test('MQTT 5.0 a rejecting PUBREC for a message sent with no stored copy leaves the store alone', async (t) => {
+test('MQTT 5.0 a rejecting PUBREC for a retained-on-subscribe message clears its stored copy', async (t) => {
   t.plan(3)
   const { broker, port } = await createServerAndConnect(t)
   await broker.persistence.storeRetained({ cmd: 'publish', topic: 'state', payload: Buffer.from('x'), qos: 2, retain: true })
@@ -1096,7 +1096,7 @@ test('MQTT 5.0 a rejecting PUBREC for a message sent with no stored copy leaves 
   raw.send({ cmd: 'pubrec', messageId, reasonCode: 0x87 })
   raw.send({ cmd: 'pingreq' })
   t.assert.equal((await raw.next()).cmd, 'pingresp', 'no PUBREL, still connected')
-  t.assert.equal(cleared, 0)
+  t.assert.equal(cleared, 1)
 })
 
 test('MQTT 5.0 disconnect() before the CONNACK closes without a DISCONNECT [MQTT-3.14.0-1]', async (t) => {
@@ -2579,7 +2579,7 @@ for (const rap of [false, true]) {
 
 for (const rap of [false, true]) {
   const flag = rap ? 1 : 0
-  test(`MQTT 5.0 a QoS 0 subscription with Retain As Published ${flag} overlapping a QoS 1 one with ${1 - flag} keeps the client connected`, async (t) => {
+  test(`MQTT 5.0 a QoS 0 subscription with Retain As Published ${flag} overlapping a QoS 1 one with ${1 - flag} leaves the message to the QoS 1 one`, async (t) => {
     const { broker, port } = await createServerAndConnect(t)
     const errors = []
     broker.on('clientError', (client, err) => errors.push(err.message))
@@ -2589,8 +2589,10 @@ for (const rap of [false, true]) {
     sub.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'rap/t', qos: 0, rap }, { topic: 'rap/#', qos: 1, rap: !rap }] })
     t.assert.equal((await sub.next()).cmd, 'suback')
     await publishRetained(broker)
-    const packets = [await withTimeout(sub.next(), 1000, null), await withTimeout(sub.next(), 1000, null)]
-    t.assert.deepEqual(packets.map(p => [p?.qos, p?.retain]).sort(), [[0, rap], [1, !rap]], 'one copy per subscription, at its own QoS')
+    const packet = await sub.next()
+    t.assert.deepEqual([packet.qos, packet.retain], [1, !rap], 'RETAIN as the QoS 1 subscription asks')
+    sub.send({ cmd: 'puback', messageId: packet.messageId })
+    t.assert.equal(await withTimeout(sub.next(), 200, null), null, 'one copy')
     t.assert.deepEqual(errors, [])
   })
 }
