@@ -1076,6 +1076,29 @@ for (const qos of [1, 2]) {
   })
 }
 
+test('MQTT 5.0 a rejecting PUBREC for a message sent with no stored copy leaves the store alone', async (t) => {
+  t.plan(3)
+  const { broker, port } = await createServerAndConnect(t)
+  await broker.persistence.storeRetained({ cmd: 'publish', topic: 'state', payload: Buffer.from('x'), qos: 2, retain: true })
+  let cleared = 0
+  const clear = broker.persistence.outgoingClearMessageId.bind(broker.persistence)
+  broker.persistence.outgoingClearMessageId = (client, packet) => {
+    cleared++
+    return clear(client, packet)
+  }
+  const raw = rawClient(t, port)
+  raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  await raw.next() // CONNACK
+  raw.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'state', qos: 2 }] })
+  await raw.next() // SUBACK
+  const { cmd, messageId } = await raw.next()
+  t.assert.equal(cmd, 'publish')
+  raw.send({ cmd: 'pubrec', messageId, reasonCode: 0x87 })
+  raw.send({ cmd: 'pingreq' })
+  t.assert.equal((await raw.next()).cmd, 'pingresp', 'no PUBREL, still connected')
+  t.assert.equal(cleared, 0)
+})
+
 test('MQTT 5.0 disconnect() before the CONNACK closes without a DISCONNECT [MQTT-3.14.0-1]', async (t) => {
   t.plan(2)
   const { port } = await createServerAndConnect(t, {
