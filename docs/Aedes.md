@@ -152,7 +152,7 @@ Emitted when the `client` registers itself to server. The `client` is not ready 
 
 Server publishes a SYS topic `$SYS/<aedes.id>/new/clients` to inform it registers the client into its registration pool. `client.id` is the payload.
 
-Nothing is sent to the client before its CONNACK. A [`client.publish`](./Client.md#clientpublish-packet-callback) made here is held until the CONNACK has been sent; a [`client.subscribe`](./Client.md#clientsubscribe-subscriptions-callback) takes effect at once, and only the packets it sends (SUBACK, retained messages) wait.
+Nothing is sent to the client before its CONNACK. A [`client.publish`](./Client.md#clientpublish-packet-callback) made here is held until the CONNACK has been sent; a [`client.subscribe`](./Client.md#clientsubscribe-subscriptions-callback) takes effect at once, and only the packets it sends (SUBACK, retained messages) wait. Publish QoS 1 and 2 messages to a client with `clean: false` from [`clientReady`](#event-clientready) instead: sent from here or from [`connackSent`](#event-connacksent), they can arrive twice or close the connection.
 
 ## Event: clientReady
 
@@ -472,7 +472,7 @@ A client's `SUBSCRIBE` and `UNSUBSCRIBE` packets, and server-side [`client.subsc
 
 If invoked `callback` with no errors, server authorizes the packet otherwise emits `clientError` with `error`.
 
-In general user should not touch the `subscription` and pass to callback, but server gives an option to change the subscription on-the-fly, by editing `subscription` or passing a new object. Retained messages are looked up with the changed filter.
+In general user should not touch the `subscription` and pass to callback, but server gives an option to change the subscription on-the-fly, by editing `subscription` or passing a new object. Retained messages are looked up with the changed filter. The changed filter is validated like the requested one: if it is malformed or exceeds `maxTopicLevels`, a SUBSCRIBE closes the client, and a session restore refuses its CONNECT.
 
 ```js
 aedes.authorizeSubscribe = function (client, sub, callback) {

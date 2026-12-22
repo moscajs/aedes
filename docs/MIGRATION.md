@@ -32,7 +32,9 @@
   or the SUBACK and retained messages of a `client.subscribe` made there,
   are held and sent right after the CONNACK. If the CONNECT is rejected they
   are not sent (a stored QoS 1 or 2 message stays for the next session); see [client.publish](./Client.md#clientpublish-packet-callback)
-  for how the failure is reported.
+  for how the failure is reported. Send QoS 1 and 2 messages to a
+  `clean: false` client from `clientReady`, not from the `client` or
+  `connackSent` event.
 - A `preConnect` or `authenticate` handler that waits for such a write's
   callback before calling its own callback now never finishes, because the
   CONNACK waits for the handler. Call the handler's callback without waiting.
@@ -78,6 +80,10 @@ and `$SYS/<aedes.id>/new/subscribes` report it. Previously they used the filter
 the client sent. The objects passed to `client.subscribe()` no longer get the
 granted `qos` written into them.
 
+The filter `authorizeSubscribe` grants is now validated like the requested one.
+If it is malformed or exceeds `maxTopicLevels`, a `SUBSCRIBE` closes the client,
+and a session restore refuses the `CONNECT` and keeps the stored filter.
+
 When `authorizeSubscribe` rewrites the topic of a stored filter on session
 restore, the granted filter now replaces it in persistence. Before, the old
 filter stayed and kept queuing offline messages.
@@ -107,6 +113,10 @@ filter stayed and kept queuing offline messages.
   fails, the broker emits `error`, with the will's `clientId`, `brokerId` and
   `topic` on the error, and does not try again. If `authorizePublish`
   denies it or fails, or its topic is invalid, it is dropped with no event.
+  Exception: if the persistence fails while looking up the offline subscribers
+  of a QoS 1 or 2 will, or while removing a will, the will stays stored and is
+  tried again later. In the first case the error lacks those three fields; in
+  the second the will is published again each time.
 - A published will no longer carries `willDelayInterval`, which is not allowed
   in a `PUBLISH`. `authorizePublish` still sees it. A retained will stored by an
   older version keeps it until the retained message is replaced or cleared.

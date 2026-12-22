@@ -833,3 +833,40 @@ test('prevent publish in QoS 0 mode', async (t) => {
   const packet = await nextPacketWithTimeOut(s, 1)
   t.assert.equal(packet, null, 'no packet')
 })
+
+for (const clean of [true, false]) {
+  for (const [granted, message] of [
+    ['t/a/b/c', /too many levels/],
+    ['t/a#', /# is only allowed/],
+    ['', /empty topic/]
+  ]) {
+    test(`an invalid filter '${granted}' granted by authorizeSubscribe closes the client and leaves no subscription, clean=${clean}`, async (t) => {
+      const s = await createAndConnect(t, { broker: { maxTopicLevels: 3 }, connect: { clean } })
+      const { broker, client } = s
+      broker.authorizeSubscribe = (client, sub, cb) =>
+        cb(null, sub.topic === 'bad' ? { ...sub, topic: granted } : sub)
+      const active = []
+      const { subscribe: add, unsubscribe: remove } = broker
+      broker.subscribe = function (topic, func, done) {
+        active.push(func)
+        add.call(this, topic, func, done)
+      }
+      broker.unsubscribe = function (topic, func, done) {
+        active.splice(active.indexOf(func), 1)
+        remove.call(this, topic, func, done)
+      }
+
+      await subscribe(t, s, 'good', 1)
+      const disconnected = once(broker, 'clientDisconnect')
+      const clientError = once(broker, 'clientError')
+      s.inStream.write({ cmd: 'subscribe', messageId: 25, subscriptions: [{ topic: 'bad', qos: 1 }] })
+      const [, err] = await clientError
+      t.assert.match(err.message, message)
+      await disconnected
+      t.assert.deepEqual(Object.keys(client.subscriptions), [])
+      t.assert.equal(active.length, 0, 'every subscription is removed')
+      const stored = await broker.persistence.subscriptionsByClient({ id: client.id })
+      t.assert.deepEqual((stored ?? []).map(sub => sub.topic), clean ? [] : ['good'])
+    })
+  }
+}

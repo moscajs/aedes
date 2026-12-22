@@ -494,6 +494,12 @@ test('topic at the level limit is accepted, one above is rejected', async (t) =>
   t.assert.equal(err.message, 'topic has too many levels', 'one level above the limit is rejected')
 })
 
+test('broker.subscribe reports a topic over maxTopicLevels', async (t) => {
+  const { broker } = await createAndConnect(t, { broker: { maxTopicLevels: 3 } })
+  const err = await new Promise(resolve => broker.subscribe('a/b/c/d', () => {}, resolve))
+  t.assert.equal(err?.message, 'topic has too many levels')
+})
+
 test('maxTopicLevels is clamped to a maximum of 100', async (t) => {
   // configuring above the qlobber ceiling must not be honored: a 101-level
   // topic is still rejected (not routed into qlobber, which would crash).
