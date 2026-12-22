@@ -2503,6 +2503,37 @@ test('MQTT 5.0 no-local subscription is left out of the overlap QoS for own publ
   t.assert.equal(delivered.qos, 0, 'only the QoS 0 subscription may deliver it')
 })
 
+// [MQTT-3.8.3-3]
+for (const [name, subscriptions, delivered] of [
+  ['a no-local filter first', [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1 }], 2],
+  ['a no-local filter last', [{ topic: 'a/b', qos: 1 }, { topic: '#', qos: 1, nl: true }], 2],
+  ['only no-local filters', [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1, nl: true }], 0],
+  ['a no-local and a QoS 0 filter', [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 0 }], 2]
+]) {
+  test(`MQTT 5.0 a persistent client's own publishes with ${name}`, async (t) => {
+    const { broker, port } = await createServerAndConnect(t)
+    broker.on('clientError', (client, err) => t.assert.fail(err))
+    const c = rawClient(t, port)
+    c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'nl-own', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+    await c.next()
+    c.send({ cmd: 'subscribe', messageId: 1, subscriptions })
+    await c.next()
+    for (const messageId of [2, 3]) {
+      c.send({ cmd: 'publish', topic: 'a/b', payload: Buffer.from(`${messageId}`), qos: 1, messageId })
+    }
+    const packets = []
+    while (packets.length < 2 + delivered) packets.push(await c.next())
+    const received = packets.filter(p => p.cmd === 'publish')
+    t.assert.deepEqual(received.map(p => p.payload.toString()), delivered ? ['2', '3'] : [])
+    for (const { qos, messageId } of received) {
+      if (qos > 0) c.send({ cmd: 'puback', messageId })
+    }
+    await delay(50)
+    const queued = await broker.persistence.outgoingStream({ id: 'nl-own' }).toArray()
+    t.assert.equal(queued.length, 0, 'nothing left in the outgoing queue')
+  })
+}
+
 // [GHSA-qx9p-r7fr-xmm4]
 test('MQTT 5.0 inbound QoS 2 receive window: receiveMaximum holds across a non-clean reconnect', async (t) => {
   t.plan(9)
