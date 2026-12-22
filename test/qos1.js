@@ -489,6 +489,166 @@ test('denial on session restore removes the stored filter', async (t) => {
   t.assert.deepEqual(outgoing.map(p => p.topic), ['kept'], 'revoked filter must not queue offline')
 })
 
+// [GHSA-x8rc-25gc-j3c3]
+test('a rewrite on session restore replaces the stored filter', async (t) => {
+  const opts = { clean: false, clientId: 'eve' }
+  const { broker, publisher, subscriber } = await createPubSub(t, {
+    subscriber: opts
+  })
+
+  await subscribe(t, subscriber, 'private/#', 1)
+  await subscribe(t, subscriber, 'kept', 1)
+  subscriber.inStream.end()
+  await delay(50)
+
+  // the rewrite is introduced while the client is offline
+  broker.authorizeSubscribe = (client, sub, cb) =>
+    cb(null, sub.topic === 'private/#' ? { topic: 'public/eve', qos: sub.qos } : sub)
+  const subscriber2 = setup(broker)
+  await connect(subscriber2, { connect: opts })
+
+  const stored = await broker.persistence.subscriptionsByClient({ id: 'eve' })
+  t.assert.deepEqual(
+    stored.map(({ topic, qos }) => ({ topic, qos })).sort((a, b) => a.topic.localeCompare(b.topic)),
+    [{ topic: 'kept', qos: 1 }, { topic: 'public/eve', qos: 1 }],
+    'the granted filter takes the place of the stored one'
+  )
+
+  subscriber2.inStream.end()
+  await delay(50)
+  for (const [topic, messageId] of [['private/x', 42], ['public/eve', 43]]) {
+    const processed = published(broker, topic)
+    await publish(t, publisher, { cmd: 'publish', topic, payload: 'world', qos: 1, messageId })
+    await processed
+  }
+  const outgoing = await broker.persistence.outgoingStream({ id: 'eve' }).toArray()
+  t.assert.deepEqual(outgoing.map(p => p.topic), ['public/eve'], 'only the granted filter may queue offline')
+})
+
+// `live` is what the first reconnect receives, `stored` what is left after it and after three
+for (const { name, authorizer, live, stored: expected } of [
+  {
+    name: 'a plain prefix does not grow the stored filter',
+    authorizer: (client, sub, cb) => cb(null, { topic: 'u/' + sub.topic, qos: sub.qos }),
+    live: ['u/private/x', 'u/public/eve'],
+    stored: [['private/#', 0], ['public/eve', 1]]
+  },
+  {
+    name: 'an in-place plain prefix does not grow the stored filter',
+    authorizer: (client, sub, cb) => { sub.topic = 'u/' + sub.topic; cb(null, sub) },
+    live: ['u/private/x', 'u/public/eve'],
+    stored: [['private/#', 0], ['public/eve', 1]]
+  },
+  {
+    name: 'an in-place rewrite replaces the stored filter',
+    authorizer: (client, sub, cb) => { if (sub.topic === 'private/#') sub.topic = 'granted'; cb(null, sub) },
+    live: ['public/eve', 'granted'],
+    stored: [['granted', 0], ['public/eve', 1]]
+  },
+  {
+    name: 'two filters rewritten in place to one by an async hook leave that one stored',
+    authorizer: (client, sub, cb) => { sub.topic = 'granted'; setImmediate(cb, null, sub) },
+    live: ['granted'],
+    stored: [['granted', 1]]
+  },
+  {
+    name: 'a rewrite to a filter the session holds keeps its options',
+    authorizer: (client, sub, cb) => cb(null, { topic: 'public/eve', qos: sub.qos }),
+    live: ['public/eve'],
+    stored: [['public/eve', 1]]
+  },
+  {
+    name: 'a granted filter that would itself be denied is not stored',
+    authorizer: (client, sub, cb) => {
+      if (sub.topic === 'granted') return cb(null, null)
+      cb(null, sub.topic === 'private/#' ? { topic: 'granted', qos: 1 } : sub)
+    },
+    live: ['public/eve', 'granted'],
+    stored: [['public/eve', 1]]
+  },
+  {
+    name: 'an error for the granted filter keeps the stored one',
+    authorizer: (client, sub, cb) => {
+      if (sub.topic === 'granted') return cb(new Error('auth backend down'))
+      cb(null, sub.topic === 'private/#' ? { topic: 'granted', qos: 1 } : sub)
+    },
+    live: ['public/eve', 'granted'],
+    stored: [['private/#', 0], ['public/eve', 1]]
+  }
+]) {
+  test(`session restore: ${name}`, async (t) => {
+    const opts = { clean: false, clientId: 'eve' }
+    const { broker, subscriber } = await createPubSub(t, { subscriber: opts })
+    await subscribe(t, subscriber, 'private/#', 0)
+    await subscribe(t, subscriber, 'public/eve', 1)
+    subscriber.inStream.end()
+    await delay(20)
+
+    const storedPairs = async () => (await broker.persistence.subscriptionsByClient({ id: 'eve' }))
+      .map(({ topic, qos }) => [topic, qos]).sort((a, b) => a[0].localeCompare(b[0]))
+
+    broker.authorizeSubscribe = authorizer
+    for (let i = 0; i < 3; i++) {
+      const s = setup(broker)
+      await connect(s, { connect: { ...opts } })
+      if (i === 0) {
+        for (const topic of ['private/x', 'u/private/x', 'public/eve', 'u/public/eve', 'granted']) {
+          await new Promise(resolve => broker.publish({ cmd: 'publish', topic, payload: 'x', qos: 0 }, resolve))
+        }
+        const received = []
+        for (let packet; (packet = await nextPacketWithTimeOut(s, 20));) received.push(packet.topic)
+        t.assert.deepEqual(received, live)
+        // a later restore may clean up what this one got wrong
+        t.assert.deepEqual(await storedPairs(), expected, 'stored after the first restore')
+      }
+      s.inStream.end()
+      await delay(20)
+    }
+    t.assert.deepEqual(await storedPairs(), expected)
+  })
+}
+
+test('session restore: a granted filter over maxTopicLevels does not replace the stored one', async (t) => {
+  const opts = { clean: false, clientId: 'eve' }
+  const { broker, subscriber } = await createPubSub(t, { subscriber: opts })
+  broker.maxTopicLevels = 3
+  await subscribe(t, subscriber, 'a/b/c', 1)
+  subscriber.inStream.end()
+  await delay(20)
+
+  broker.authorizeSubscribe = (client, sub, cb) =>
+    cb(null, sub.topic.startsWith('t/') ? sub : { topic: 't/' + sub.topic, qos: sub.qos })
+  const clientError = withTimeout(once(broker, 'clientError'), 1000, [])
+  await connect(setup(broker), { connect: opts, noWait: true })
+  const [, err] = await clientError
+  t.assert.match(err?.message ?? '', /too many levels/)
+  const stored = await broker.persistence.subscriptionsByClient({ id: 'eve' })
+  t.assert.deepEqual(stored.map(s => s.topic), ['a/b/c'])
+})
+
+test('a store error while replacing a filter rewritten on restore fails the CONNECT and keeps the filter', async (t) => {
+  const opts = { clean: false, clientId: 'eve' }
+  const { broker, subscriber } = await createPubSub(t, {
+    subscriber: opts
+  })
+
+  await subscribe(t, subscriber, 'private/#', 1)
+  subscriber.inStream.end()
+  await delay(50)
+
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, { topic: 'public/eve', qos: sub.qos })
+  broker.persistence.addSubscriptions = async () => {
+    throw new Error('store down')
+  }
+  const clientError = withTimeout(once(broker, 'clientError'), 1000, [])
+  const subscriber2 = setup(broker)
+  await connect(subscriber2, { connect: opts, noWait: true })
+  const [, err] = await clientError
+  t.assert.equal(err?.message, 'store down', 'store error must reach clientError')
+  const stored = await broker.persistence.subscriptionsByClient({ id: 'eve' })
+  t.assert.deepEqual(stored.map(s => s.topic), ['private/#'])
+})
+
 test('a denied re-SUBSCRIBE leaves the held filter intact', async (t) => {
   const { broker, publisher, subscriber } = await createPubSub(t, {
     subscriber: { clean: false, clientId: 'abcde' }

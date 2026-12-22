@@ -70,6 +70,33 @@
 - Retained and queued messages stored by an older version keep such properties.
   Clear or replace those messages if a subscriber has trouble with them.
 
+### Rewritten subscriptions (GHSA-x8rc-25gc-j3c3)
+
+When `authorizeSubscribe` passes a new object with a different `topic`,
+retained messages are now looked up with that topic, and the `subscribe` event
+and `$SYS/<aedes.id>/new/subscribes` report it. Previously they used the filter
+the client sent. The objects passed to `client.subscribe()` no longer get the
+granted `qos` written into them.
+
+When `authorizeSubscribe` rewrites the topic of a stored filter on session
+restore, the granted filter now replaces it in persistence. Before, the old
+filter stayed and kept queuing offline messages.
+
+- Before replacing the filter, aedes calls `authorizeSubscribe` once more with
+  the granted one, and the answer decides:
+  - unchanged: it replaces the old filter;
+  - denied: the old filter is removed and nothing is stored in its place;
+  - rewritten again (a plain prefix such as `'tenant/' + topic`) or an error: the
+    old filter stays, and keeps queuing offline messages that are delivered on
+    every reconnect. Make the rewrite skip topics it already rewrote, see
+    [authorizeSubscribe](./Aedes.md#handler-authorizesubscribe-client-subscription-callback),
+    or drop those messages in `authorizeForward`.
+- Messages already queued for the old filter are still delivered on the
+  reconnect that replaces it; use `authorizeForward` to drop them.
+- The replacement is permanent: after reverting the rewrite, clients must
+  subscribe again to get the original filter back.
+- A change of only `qos` on restore is not written to persistence.
+
 ## Upgrading to 1.3.0
 
 Version 1.3.0 fixes three security advisories. No API is removed; the notes

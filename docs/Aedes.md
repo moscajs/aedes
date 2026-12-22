@@ -220,7 +220,7 @@ Emitted when `client` sends a `PINGREQ`.
 
 Emitted when `client` successfully subscribe the `subscriptions` in server.
 
-`subscriptions` is an array of `{ topic: topic, qos: qos }`. The array excludes duplicated topics and includes negated subscriptions where `qos` equals to `128`. See more on [authorizeSubscribe](#handler-authorizesubscribe-client-subscription-callback)
+`subscriptions` is an array of `{ topic: topic, qos: qos }`. The array excludes duplicated topics and includes negated subscriptions where `qos` equals to `128`. If `authorizeSubscribe` changed a filter, `topic` is the filter it granted, not the one the client sent. See more on [authorizeSubscribe](#handler-authorizesubscribe-client-subscription-callback)
 
 Server publishes a SYS topic `$SYS/<aedes.id>/new/subscribes` to inform a client successfully subscribed to one or more topics. The payload is a JSON that has `clientId` and `subs` props. `subs` lists only the entries of `subscriptions` that created a subscription or changed an existing one (`qos`, `rh`, `rap` or `nl`); refused (`128`) and unchanged entries are left out, and nothing is published when no entry qualifies.
 
@@ -472,7 +472,7 @@ A client's `SUBSCRIBE` and `UNSUBSCRIBE` packets, and server-side [`client.subsc
 
 If invoked `callback` with no errors, server authorizes the packet otherwise emits `clientError` with `error`.
 
-In general user should not touch the `subscription` and pass to callback, but server gives an option to change the subscription on-the-fly.
+In general user should not touch the `subscription` and pass to callback, but server gives an option to change the subscription on-the-fly, by editing `subscription` or passing a new object. Retained messages are looked up with the changed filter.
 
 ```js
 aedes.authorizeSubscribe = function (client, sub, callback) {
@@ -487,6 +487,18 @@ aedes.authorizeSubscribe = function (client, sub, callback) {
   callback(null, sub)
 }
 ```
+
+On session restore the handler receives filters it may already have rewritten, so a rewrite must leave its own output unchanged:
+
+```js
+aedes.authorizeSubscribe = function (client, sub, callback) {
+  const prefix = 'tenant/'
+  const topic = sub.topic.startsWith(prefix) ? sub.topic : prefix + sub.topic
+  callback(null, { ...sub, topic })
+}
+```
+
+Otherwise the restored subscription is rewritten twice, and a stored filter that should no longer be allowed is not replaced. To check this, the handler is called once more with the granted filter before a stored one is replaced.
 
 To negate a subscription, set the subscription to `null`. Aedes ignores the negated subscription and the `qos` in `SubAck` is set to `128` (MQTT 3.1.1) based on [MQTT 3.11 spec](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/mqtt-v3.1.1.html#_Toc385349323). For an __MQTT 5.0__ client the SUBACK reason code is the more specific `0x87` (Not authorized) instead of the coarse `0x80`, and the SUBACK carries a broker-generated Reason String (e.g. `not authorized to subscribe`), gated by Request Problem Information:
 
