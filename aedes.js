@@ -494,13 +494,9 @@ export class Aedes extends EventEmitter {
       this.emit('willDropped', client, will)
       return
     }
-    // A takeover for this id is in flight: a resuming connection cancels the
+    // A takeover for this id is in flight: the resuming connection cancels the
     // delayed will, so don't schedule (or, at the cap, prematurely publish) it.
-    // A Clean Start ends the session instead, so the will is published now.
-    if (this._takingOver.has(client.id)) {
-      if (this._takingOver.get(client.id)) this.publishWill(client, will)
-      return
-    }
+    if (this._takingOver.has(client.id)) return
     // Clear any stale timer for this id first so its armLongTimer handle is
     // never orphaned (defensive).
     this.clearDelayedWill(client.id)
