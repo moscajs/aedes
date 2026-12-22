@@ -5,7 +5,7 @@ import Packet from 'aedes-packet'
 import memory from 'aedes-persistence'
 import mqemitter from 'mqemitter'
 import Client from './lib/client.js'
-import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, cleanIncoming } from './lib/utils.js'
+import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, cleanIncoming, markAfterDelivery } from './lib/utils.js'
 import { SESSION_NEVER_EXPIRES, RECEIVE_MAXIMUM_DEFAULT, ReasonCodes } from './lib/constants.js'
 import pkg from './package.json' with { type: 'json' }
 
@@ -292,6 +292,13 @@ export class Aedes extends EventEmitter {
       p.messageExpiry = Date.now() + (p.properties.messageExpiryInterval * 1000)
     }
     const publishFuncs = p.qos > 0 ? publishFuncsQoS : publishFuncsSimple
+    if (p.qos > 0 && done) {
+      // QoS 2 rolls back only failures that happened before delivery
+      const callerDone = done
+      done = function (err) {
+        callerDone.call(this, err && this.delivering ? markAfterDelivery(err) : err)
+      }
+    }
 
     runSeries(new PublishState(this, client, packet), publishFuncs, p, done)
   }
@@ -550,6 +557,7 @@ function storeRetained (packet, done) {
 }
 
 function emitPacket (packet, done) {
+  this.delivering = true
   if (this.client) packet.clientId = this.client.id
   this.broker.mq.emit(packet, done)
 }
@@ -667,5 +675,6 @@ class PublishState {
     this.broker = broker
     this.client = client
     this.packet = packet
+    this.delivering = false
   }
 }
