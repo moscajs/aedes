@@ -5,7 +5,7 @@ import Packet from 'aedes-packet'
 import memory from 'aedes-persistence'
 import mqemitter from 'mqemitter'
 import Client from './lib/client.js'
-import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, cleanIncoming, markAfterDelivery } from './lib/utils.js'
+import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, cleanIncoming } from './lib/utils.js'
 import { SESSION_NEVER_EXPIRES, RECEIVE_MAXIMUM_DEFAULT, ReasonCodes } from './lib/constants.js'
 import pkg from './package.json' with { type: 'json' }
 
@@ -293,10 +293,11 @@ export class Aedes extends EventEmitter {
     }
     const publishFuncs = p.qos > 0 ? publishFuncsQoS : publishFuncsSimple
     if (p.qos > 0 && done) {
-      // QoS 2 rolls back only failures before mq.emit; offline enqueue counts as before
+      // tell QoS 2 whether mq.emit ran, so it rolls back only failures before
+      // delivery; offline enqueue counts as before
       const callerDone = done
       done = function (err) {
-        callerDone.call(this, err && this.deliveryStarted ? markAfterDelivery(err) : err)
+        callerDone.call(this, err, this.deliveryStarted)
       }
     }
 

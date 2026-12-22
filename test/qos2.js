@@ -1067,6 +1067,34 @@ test('QoS 2 inbound: duplicate PUBRELs racing in one chunk both get PUBCOMP', as
   t.assert.equal(client._inboundInflight.size, 0)
 })
 
+test('QoS 2 inbound: PUBCOMP when the delete rejects and the record is gone', async (t) => {
+  t.plan(2)
+
+  const s = await createAndConnect(t, { broker: { maxInflightInbound: 2 } })
+  const client = s.broker.clients['my-client']
+
+  s.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, messageId: 1 })
+  await nextPacket(s)
+
+  const persistence = s.broker.persistence
+  const originalDel = persistence.incomingDelPacket.bind(persistence)
+  const originalGet = persistence.incomingGetPacket.bind(persistence)
+  persistence.incomingDelPacket = () => Promise.reject(new Error('injected del'))
+  t.after(() => {
+    persistence.incomingDelPacket = originalDel
+    persistence.incomingGetPacket = originalGet
+  })
+  // a persistence that resolves not-found instead of rejecting
+  persistence.incomingGetPacket = (c, p) => {
+    persistence.incomingGetPacket = () => Promise.resolve(undefined)
+    return originalGet(c, p)
+  }
+
+  s.inStream.write({ cmd: 'pubrel', messageId: 1 })
+  t.assert.equal((await nextPacket(s)).cmd, 'pubcomp')
+  t.assert.equal(client._inboundInflight.size, 0)
+})
+
 test('QoS 2 inbound: PUBCOMP when both the delete and the re-check reject', async (t) => {
   t.plan(2)
 
