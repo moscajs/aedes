@@ -336,6 +336,72 @@ test('subscribe QoS 1, but publish QoS 2', async (t) => {
   t.assert.deepEqual(structuredClone(packet), expected, 'packet must match')
 })
 
+test('MQTT 3.1.1 resumes a QoS 2 publish when all matches are QoS 1', async (t) => {
+  t.plan(7)
+  const opts = { clientId: 'offline', clean: false }
+  const { broker, publisher, subscriber } = await createPubSub(t, { subscriber: opts })
+  await subscribe(t, subscriber, 'hello', 1)
+  subscriber.inStream.end()
+  await once(broker, 'clientDisconnect')
+
+  await publish(t, publisher, { cmd: 'publish', topic: 'hello', qos: 2, messageId: 42 })
+  const resumed = setup(broker)
+  const connack = await connect(resumed, { connect: opts })
+  t.assert.equal(connack.sessionPresent, true)
+  t.assert.equal((await nextPacket(resumed)).qos, 1)
+})
+
+test('overlapping filters queue one copy at the highest matching QoS', async (t) => {
+  t.plan(3)
+  const { broker } = await createAndConnect(t)
+  for (const [published, first, second] of [[2, 1, 2], [2, 2, 2], [1, 1, 2]]) {
+    const client = { id: 'offline-' + published + first + second }
+    const topic = client.id + '/topic'
+    await broker.persistence.addSubscriptions(client, [
+      { topic: client.id + '/#', qos: first },
+      { topic, qos: second }
+    ])
+    const err = await new Promise(resolve => broker.publish({ topic, qos: published }, resolve))
+    if (err) throw err
+    const queued = await broker.persistence.outgoingStream(client).toArray()
+    t.assert.deepEqual(queued.map(p => p.qos), [published])
+  }
+})
+
+test('a failed QoS 1 enqueue fails the mixed QoS publish', async (t) => {
+  t.plan(1)
+  const { broker } = await createAndConnect(t)
+  const error = new Error('enqueue failed')
+  broker.persistence.subscriptionsByTopic = async () => [{ clientId: 'a', qos: 1 }, { clientId: 'b', qos: 2 }]
+  broker.persistence.outgoingEnqueueCombi = async (subs, packet) => {
+    if (packet.qos === 1) throw error
+  }
+  const err = await new Promise(resolve => broker.publish({ topic: 'hello', qos: 2 }, resolve))
+  t.assert.equal(err, error)
+})
+
+test('live persistent subscribers update the correct queue entries in a mixed batch', async (t) => {
+  t.plan(21)
+  const { broker, subscriber, publisher } = await createPubSub(t, { subscriber: { clean: false } })
+  const other = setup(broker)
+  await connect(other, { connect: { clientId: 'other', clean: false } })
+  await subscribe(t, subscriber, 'hello', 1)
+  await subscribe(t, other, 'hello', 1)
+  await subscribe(t, other, '#', 2)
+  await publish(t, publisher, { cmd: 'publish', topic: 'hello', qos: 2, messageId: 42 })
+  for (const [session, qos] of [[subscriber, 1], [other, 2]]) {
+    const packet = await nextPacket(session)
+    const [queued] = await broker.persistence.outgoingStream(session.client).toArray()
+    t.assert.equal(packet.qos, qos)
+    t.assert.equal(queued.messageId, packet.messageId)
+  }
+
+  // The highest grant must still win when no other client matches.
+  await subscribe(t, other, 'second', 1)
+  await publish(t, publisher, { cmd: 'publish', topic: 'second', qos: 2, messageId: 43 })
+  t.assert.equal((await nextPacket(other)).qos, 2)
+})
+
 test('restore QoS 2 subscriptions not clean', async (t) => {
   t.plan(9)
 

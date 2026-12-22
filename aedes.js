@@ -565,34 +565,41 @@ function enqueueOffline (packet, done) {
     .then(subs => enqueuer.done(null, subs), enqueuer.done)
 }
 
-function enqueueByQoS (persistence, subs, packet) {
-  // Offline subscriptions have QoS 1 or 2. Only a QoS 2 publish can
-  // need a downgrade, and the original packet is still used for live delivery.
-  if (packet.qos !== 2 || !subs.some(sub => sub.qos === 1)) {
-    return persistence.outgoingEnqueueCombi(subs, packet)
-  }
-
-  // Overlapping filters can match the same client. Queue one copy at
-  // the highest granted QoS, not one copy in each batch.
+function enqueueByQoS (broker, subs, packet) {
+  const { persistence } = broker
+  // Overlapping filters queue one copy per client at the highest grant.
   const byClient = new Map()
   for (const sub of subs) {
     const current = byClient.get(sub.clientId)
     if (!current || sub.qos > current.qos) byClient.set(sub.clientId, sub)
   }
 
+  if (packet.qos < 2) return persistence.outgoingEnqueueCombi([...byClient.values()], packet)
+
   const qos1 = []
-  const rest = []
+  const qos2 = []
   for (const sub of byClient.values()) {
     if (sub.qos === 1) qos1.push(sub)
-    else rest.push(sub)
+    else qos2.push(sub)
   }
 
-  if (!qos1.length) return persistence.outgoingEnqueueCombi(rest, packet)
-  const downgraded = new Packet(packet)
-  downgraded.qos = 1
-  const queued = persistence.outgoingEnqueueCombi(qos1, downgraded)
-  if (!rest.length) return queued
-  return Promise.all([queued, persistence.outgoingEnqueueCombi(rest, packet)])
+  const queued = persistence.outgoingEnqueueCombi(qos2, packet)
+  if (qos2.length === subs.length) return queued
+
+  // Live persistent sessions must update the same queue entry, even across brokers.
+  const queueInfo = { qos2Filters: [...new Set(qos2.map(sub => sub.topic))] }
+  const pending = [queued]
+  if (qos1.length) {
+    const downgraded = new Packet(packet)
+    downgraded.qos = 1
+    // Redis keys the shared packet body and reference count by broker id and counter.
+    downgraded.brokerCounter = ++broker.counter
+    queueInfo.qos1Counter = downgraded.brokerCounter
+    pending.push(persistence.outgoingEnqueueCombi(qos1, downgraded))
+  }
+  return Promise.all(pending).then(() => {
+    packet.queueInfo = queueInfo
+  })
 }
 
 class DoEnqueues {
@@ -627,7 +634,7 @@ class DoEnqueues {
       that.complete = null
       that.topic = null
 
-      enqueueByQoS(broker.persistence, subs, packet)
+      enqueueByQoS(broker, subs, packet)
         .then(() => complete(null), complete)
     }
   }
