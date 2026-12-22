@@ -11,6 +11,7 @@ import {
   publish,
   setup,
   subscribe,
+  subscribeMultiple,
 } from './helper.js'
 import { Aedes } from '../aedes.js'
 
@@ -306,6 +307,73 @@ test('new QoS 0 subscribers receive downgraded QoS 1 retained messages when clea
   await once(broker, 'closed')
   t.assert.equal(broker.counter, 9)
 })
+
+// [MQTT-3.3.5-1] a wildcard subscription caps retained messages at its granted QoS
+for (const filter of ['hello/#', 'hello/+', '#']) {
+  test(`new QoS 0 subscribers to ${filter} receive downgraded QoS 1 retained messages`, async (t) => {
+    const publisher = await createAndConnect(t)
+    const broker = publisher.broker
+
+    await publish(t, publisher, {
+      cmd: 'publish',
+      topic: 'hello/world',
+      payload: 'world',
+      qos: 1,
+      retain: true,
+      messageId: 42
+    })
+
+    const subscriber = setup(broker)
+    await connect(subscriber)
+    await subscribe(t, subscriber, filter, 0)
+    const packet = await nextPacket(subscriber)
+    delete packet.messageId
+    t.assert.deepEqual(structuredClone(packet), {
+      cmd: 'publish',
+      topic: 'hello/world',
+      payload: Buffer.from('world'),
+      qos: 0,
+      retain: true,
+      dup: false,
+      length: 18
+    }, 'packet must match')
+  })
+}
+
+// [MQTT-3.3.5-1] a retained message matching several filters of one SUBSCRIBE gets the highest granted QoS
+// and only the filters of that SUBSCRIBE count, not earlier subscriptions
+for (const { name, pubQoS, earlier, subs, qos } of [
+  { name: 'hello/world QoS 0 + hello/+ QoS 1', pubQoS: 2, subs: [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/+', qos: 1 }], qos: 1 },
+  { name: 'after hello/+ QoS 2, hello/world QoS 0', pubQoS: 1, earlier: { topic: 'hello/+', qos: 2 }, subs: [{ topic: 'hello/world', qos: 0 }], qos: 0 }
+]) {
+  test(`${name} receive a QoS ${pubQoS} retained message at QoS ${qos}`, async (t) => {
+    const publisher = await createAndConnect(t)
+    const broker = publisher.broker
+
+    await publish(t, publisher, {
+      cmd: 'publish',
+      topic: 'hello/world',
+      payload: 'world',
+      qos: pubQoS,
+      retain: true,
+      messageId: 42
+    })
+
+    const subscriber = setup(broker)
+    await connect(subscriber)
+    if (earlier) {
+      await subscribe(t, subscriber, earlier.topic, earlier.qos)
+      const first = await nextPacket(subscriber)
+      t.assert.equal(first.qos, 1, 'earlier subscription gets it at QoS 1')
+      subscriber.inStream.write({ cmd: 'puback', messageId: first.messageId })
+    }
+    await subscribeMultiple(t, subscriber, subs, subs.map(s => s.qos))
+    const packet = await nextPacket(subscriber)
+    t.assert.equal(packet.cmd, 'publish')
+    t.assert.equal(packet.retain, true)
+    t.assert.equal(packet.qos, qos)
+  })
+}
 
 // [MQTT-3.3.1-10]
 test('clean retained messages', async (t) => {
