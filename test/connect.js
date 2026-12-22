@@ -753,22 +753,48 @@ for (const ele of [
   })
 }
 
-// Node.js 26 read(null) returns one buffered chunk per call (#1181)
-test('connect when the CONNECT packet arrives split into several buffered chunks', async (t) => {
+test('packets split into several buffered chunks are all parsed', async (t) => {
+  t.plan(4)
+
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const s = setup(broker)
+  // CONNECT (v4, clean, clientId 'split') then PINGREQ, one byte per write so
+  // every chunk is queued before the first 'readable' event fires
+  for (const byte of Buffer.from('10 11 00 04 4D 51 54 54 04 02 00 00 00 05 73 70 6C 69 74 C0 00'.replace(/ /g, ''), 'hex')) {
+    s.conn.write(Buffer.of(byte))
+  }
+
+  const connack = await withTimeout(nextPacket(s), 1000, null)
+  t.assert.ok(connack, 'timed out waiting for CONNACK')
+  t.assert.equal(connack.returnCode, 0, 'connection accepted')
+  const pingresp = await withTimeout(nextPacket(s), 1000, null)
+  t.assert.ok(pingresp, 'timed out waiting for PINGRESP')
+  t.assert.equal(pingresp.cmd, 'pingresp', 'PINGREQ in a later chunk handled')
+})
+
+test('a handler calling done() synchronously does not re-enter the parser', async (t) => {
   t.plan(2)
 
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
 
   const s = setup(broker)
-  // queue every chunk before the first 'readable' event fires
-  for (const byte of ['10', '11', '00', '04', '4D', '51', '54', '54', '04', '02', '00', '00', '00', '05', '73', '70', '6C', '69', '74']) {
-    rawWrite(s, byte)
-  }
+  // cmd: 'connect', protocolVersion: 5, clean: true, clientId: '', keepalive: 0
+  rawWrite(s, '10 0D 00 04 4D 51 54 54 05 02 00 00 00 00 00')
+  await nextPacket(s)
 
-  const connack = await withTimeout(nextPacket(s), 1000, null)
-  t.assert.equal(connack?.cmd, 'connack', 'CONNACK received')
-  t.assert.equal(connack?.returnCode, 0, 'connection accepted')
+  // the v5 PUBREC with reason 0x80 calls done() synchronously while two
+  // PINGREQs are still buffered as separate chunks
+  rawWrite(s, '50 03 00 01 80')
+  rawWrite(s, 'C0 00')
+  rawWrite(s, 'C0 00')
+
+  for (let i = 1; i <= 2; i++) {
+    const packet = await withTimeout(nextPacket(s), 1000, null)
+    t.assert.equal(packet?.cmd, 'pingresp', `PINGRESP ${i} received`)
+  }
 })
 
 // websocket based connections
