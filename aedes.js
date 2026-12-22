@@ -147,7 +147,7 @@ export class Aedes extends EventEmitter {
     // MQTT 5.0: clientIds whose session is mid-takeover (a new connection is
     // replacing an existing one). While an id is in flight, the *old* client's
     // close must not expire or wipe the session the new connection is resuming.
-    // The value is the new connection's Clean Start flag.
+    // Maps each such id to the new connection's Clean Start flag.
     this._takingOver = new Map()
     this.closed = true
   }
@@ -363,12 +363,13 @@ export class Aedes extends EventEmitter {
     this._takingOver.delete(client.id)
     this.clearSessionExpiry(client.id)
     // Clean Start ends the previous session, so its delayed will is sent now (§3.1.3.2.2)
-    const endedWill = client._cleanStart ? this.delayedWills.get(client.id) : undefined
+    const endedWillTimer = client._cleanStart ? this.delayedWills.get(client.id) : undefined
     this.clearDelayedWill(client.id)
     this.connectedClients++
     this.clients[client.id] = client
     client._registered = true
-    if (endedWill) endedWill.onFire()
+    // fired once this client holds the id, so the will's cleanup keeps this client's stored will
+    if (endedWillTimer) endedWillTimer.onFire()
     this.emit('client', client)
     this.publish({
       topic: $SYS_PREFIX + this.id + '/new/clients',
