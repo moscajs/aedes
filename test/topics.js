@@ -1,11 +1,13 @@
 import { test } from 'node:test'
 import { once } from 'node:events'
 import {
+  brokerPublish,
   checkNoPacket,
   createAndConnect,
   createPubSub,
   delay,
   nextPacket,
+  nextPacketWithTimeOut,
   subscribe,
 } from './helper.js'
 import { cappedQoS, topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
@@ -342,6 +344,80 @@ for (const sub of [
     await checkNoPacket(t, subscriber, 10)
   })
 }
+
+// [MQTT-3.3.5-1] one copy, at the highest grant, and nothing stays queued
+for (const clean of [false, true]) {
+  for (const subs of [
+    [['#', 0], ['hello/world', 1]],
+    [['hello/world', 1], ['#', 0]],
+    [['hello/world', 0], ['#', 1]],
+    [['#', 1], ['hello/world', 0]],
+    [['hello/#', 0], ['+/world', 2]],
+    [['+/world', 2], ['hello/#', 0]],
+    [['#', 0], ['hello/+', 1], ['hello/world', 2]],
+    [['#', 0], ['hello/world', 0]]
+  ]) {
+    for (const qos of [1, 2]) {
+      const filters = subs.map(([topic, qos]) => `${topic} QoS ${qos}`).join(' + ')
+      test(`QoS ${qos} publish on ${filters} is delivered once, clean=${clean}`, async (t) => {
+        const s = await createAndConnect(t, { connect: { clean } })
+        s.broker.on('clientError', (client, err) => t.assert.fail(err))
+        for (const [topic, qos] of subs) {
+          await subscribe(t, s, topic, qos)
+        }
+
+        await brokerPublish(s, { topic: 'hello/world', payload: 'x', qos })
+
+        const packet = await nextPacketWithTimeOut(s, 500)
+        const expected = Math.min(qos, Math.max(...subs.map(([, qos]) => qos)))
+        t.assert.equal(packet?.cmd, 'publish', 'message delivered')
+        t.assert.equal(packet.topic, 'hello/world')
+        t.assert.equal(packet.qos, expected)
+        const { messageId } = packet
+        if (expected === 1) {
+          s.inStream.write({ cmd: 'puback', messageId })
+        } else if (expected === 2) {
+          s.inStream.write({ cmd: 'pubrec', messageId })
+          t.assert.equal((await nextPacketWithTimeOut(s, 500))?.cmd, 'pubrel')
+          s.inStream.write({ cmd: 'pubcomp', messageId })
+        }
+        await checkNoPacket(t, s, 20)
+        const queued = await s.broker.persistence.outgoingStream(s.client).toArray()
+        t.assert.equal(queued.length, 0, 'nothing left in the outgoing queue')
+      })
+    }
+  }
+}
+
+test('messages published back to back on overlapped QoS 0 and QoS 1 filters all reach a persistent client', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false } })
+  s.broker.on('clientError', (client, err) => t.assert.fail(err))
+  await subscribe(t, s, '#', 0)
+  await subscribe(t, s, 'hello/world', 1)
+
+  const payloads = ['1', '2', '3']
+  await Promise.all(payloads.map(payload => brokerPublish(s, { topic: 'hello/world', payload, qos: 1 })))
+  for (const payload of payloads) {
+    const packet = await nextPacketWithTimeOut(s, 500)
+    t.assert.equal(packet?.payload.toString(), payload)
+    s.inStream.write({ cmd: 'puback', messageId: packet.messageId })
+  }
+  await checkNoPacket(t, s, 20)
+})
+
+test('a QoS 0 subscription that leaves the message to another one calls back asynchronously', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false } })
+  await subscribe(t, s, '#', 0)
+  await subscribe(t, s, 'hello/world', 1)
+  let called = false
+  const { promise, resolve } = Promise.withResolvers()
+  s.client.subscriptions['#'].func({ cmd: 'publish', topic: 'hello/world', payload: 'x', qos: 1 }, () => {
+    called = true
+    resolve()
+  })
+  t.assert.equal(called, false)
+  await promise
+})
 
 test('topicMatches follows the MQTT topic filter rules', (t) => {
   const cases = [
