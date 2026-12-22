@@ -604,6 +604,43 @@ function enqueueOffline (packet, done) {
     .then(subs => enqueuer.done(null, subs), enqueuer.done)
 }
 
+function enqueueByQoS (broker, subs, packet) {
+  const { persistence } = broker
+  // Overlapping filters queue one copy per client at the highest grant.
+  const byClient = new Map()
+  for (const sub of subs) {
+    const current = byClient.get(sub.clientId)
+    if (!current || sub.qos > current.qos) byClient.set(sub.clientId, sub)
+  }
+
+  if (packet.qos < 2) return persistence.outgoingEnqueueCombi([...byClient.values()], packet)
+
+  const qos1 = []
+  const qos2 = []
+  for (const sub of byClient.values()) {
+    if (sub.qos === 1) qos1.push(sub)
+    else qos2.push(sub)
+  }
+
+  const queued = persistence.outgoingEnqueueCombi(qos2, packet)
+  if (qos2.length === subs.length) return queued
+
+  // Live persistent sessions must update the same queue entry, even across brokers.
+  const queueInfo = { qos2Filters: [...new Set(qos2.map(sub => sub.topic))] }
+  const pending = [queued]
+  if (qos1.length) {
+    const downgraded = new Packet(packet)
+    downgraded.qos = 1
+    // Redis keys the shared packet body and reference count by broker id and counter.
+    downgraded.brokerCounter = ++broker.counter
+    queueInfo.qos1Counter = downgraded.brokerCounter
+    pending.push(persistence.outgoingEnqueueCombi(qos1, downgraded))
+  }
+  return Promise.all(pending).then(() => {
+    packet.queueInfo = queueInfo
+  })
+}
+
 class DoEnqueues {
   constructor () {
     this.next = null
@@ -636,7 +673,7 @@ class DoEnqueues {
       that.complete = null
       that.topic = null
 
-      broker.persistence.outgoingEnqueueCombi(subs, packet)
+      enqueueByQoS(broker, subs, packet)
         .then(() => complete(null), complete)
     }
   }

@@ -1663,6 +1663,43 @@ test('MQTT 5.0 a non-clean reconnect receives the prior session\'s queued messag
   t.assert.equal(payload.toString(), 'queued', 'queued message delivered on a non-clean resume')
 })
 
+test('MQTT 5.0 queued QoS 2 messages respect each subscription QoS on resume', async (t) => {
+  t.plan(6)
+  const { broker, connect } = await createServerAndConnect(t)
+  const sessions = [1, 2].map(qos => ({
+    clientId: 'offline-' + qos,
+    clean: false,
+    properties: { sessionExpiryInterval: 60 }
+  }))
+
+  for (const [i, options] of sessions.entries()) {
+    const sub = connect(options)
+    await once(sub, 'connect')
+    const [grant] = await sub.subscribeAsync('offline/topic', { qos: i + 1 })
+    t.assert.equal(grant.qos, i + 1)
+    await sub.endAsync()
+  }
+
+  const pub = connect({ clientId: 'offline-pub' })
+  await once(pub, 'connect')
+  await pub.publishAsync('offline/topic', 'queued', { qos: 2 })
+
+  const [[low], [high]] = await Promise.all(sessions.map(({ clientId }) =>
+    broker.persistence.outgoingStream({ id: clientId }).toArray()
+  ))
+  t.assert.notEqual(low.brokerCounter, high.brokerCounter, 'Redis stores one packet per broker id and counter')
+
+  const delivered = await Promise.all(sessions.map(async options => {
+    const sub = connect(options)
+    const message = once(sub, 'message')
+    const [connack] = await once(sub, 'connect')
+    t.assert.equal(connack.sessionPresent, true)
+    const [, , packet] = await message
+    return packet.qos
+  }))
+  t.assert.deepEqual(delivered, [1, 2])
+})
+
 test('MQTT 5.0 CONNECT with receiveMaximum 0 is rejected (Protocol Error)', async (t) => {
   t.plan(1)
   const { broker, port } = await createServerAndConnect(t)
