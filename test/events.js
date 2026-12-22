@@ -7,6 +7,7 @@ import {
   connect,
   createAndConnect,
   delay,
+  dropAndHoldClose,
   nextPacketWithTimeOut,
   setup,
   subscribe,
@@ -255,8 +256,8 @@ test('clear closed clients when the same clientId is managed by another broker',
   const clientId = 'closed-client'
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
-  // simulate a closed client on the broker
-  broker.clients[clientId] = { closed: true, broker }
+  // simulate a closed client on the broker; _registered mirrors what registration sets
+  broker.clients[clientId] = { id: clientId, closed: true, _registered: true, broker }
   broker.connectedClients = 1
 
   await new Promise(resolve => {
@@ -267,4 +268,25 @@ test('clear closed clients when the same clientId is managed by another broker',
       resolve()
     })
   })
+})
+
+test('a closing client cleared by another broker is unregistered once', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const s = setup(broker)
+  await connect(s, { connect: { clientId: 'dup' } })
+  await subscribe(t, s, 'foo', 0)
+  const release = await dropAndHoldClose(broker, s.client)
+
+  const disconnects = []
+  broker.on('clientDisconnect', (client) => disconnects.push(client))
+  // simulate the same client connecting to another broker of the cluster
+  await brokerPublish(s, { topic: '$SYS/anotherbroker/new/clients', payload: Buffer.from('dup') })
+  t.assert.equal(broker.clients.dup, undefined)
+
+  release()
+  await delay(10)
+  t.assert.deepEqual(disconnects, [s.client], 'one clientDisconnect, from the cluster path')
+  t.assert.equal(broker.connectedClients, 0)
 })
