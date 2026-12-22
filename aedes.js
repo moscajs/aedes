@@ -147,7 +147,8 @@ export class Aedes extends EventEmitter {
     // MQTT 5.0: clientIds whose session is mid-takeover (a new connection is
     // replacing an existing one). While an id is in flight, the *old* client's
     // close must not expire or wipe the session the new connection is resuming.
-    this._takingOver = new Set()
+    // The value is the new connection's Clean Start flag.
+    this._takingOver = new Map()
     this.closed = true
   }
 
@@ -347,7 +348,7 @@ export class Aedes extends EventEmitter {
       // over; tell the old v5 connection with reason code 0x8E (Session taken
       // over) before closing it. Mark the id as in-flight so the old client's
       // close doesn't expire/wipe the session this connection is resuming.
-      this._takingOver.add(client.id)
+      this._takingOver.set(client.id, client._cleanStart === true)
       this.clients[client.id].disconnect({ reasonCode: ReasonCodes.SESSION_TAKEN_OVER }, function closeClient () {
         that._finishRegisterClient(client)
       })
@@ -361,10 +362,13 @@ export class Aedes extends EventEmitter {
     // any delayed will (the session continues, so the will is not sent).
     this._takingOver.delete(client.id)
     this.clearSessionExpiry(client.id)
+    // Clean Start ends the previous session, so its delayed will is sent now (§3.1.3.2.2)
+    const endedWill = client._cleanStart ? this.delayedWills.get(client.id) : undefined
     this.clearDelayedWill(client.id)
     this.connectedClients++
     this.clients[client.id] = client
     client._registered = true
+    if (endedWill) endedWill.onFire()
     this.emit('client', client)
     this.publish({
       topic: $SYS_PREFIX + this.id + '/new/clients',
@@ -489,9 +493,13 @@ export class Aedes extends EventEmitter {
       this.emit('willDropped', client, will)
       return
     }
-    // A takeover for this id is in flight: the resuming connection cancels the
+    // A takeover for this id is in flight: a resuming connection cancels the
     // delayed will, so don't schedule (or, at the cap, prematurely publish) it.
-    if (this._takingOver.has(client.id)) return
+    // A Clean Start ends the session instead, so the will is published now.
+    if (this._takingOver.has(client.id)) {
+      if (this._takingOver.get(client.id)) this.publishWill(client, will)
+      return
+    }
     // Clear any stale timer for this id first so its armLongTimer handle is
     // never orphaned (defensive).
     this.clearDelayedWill(client.id)
@@ -522,6 +530,7 @@ export class Aedes extends EventEmitter {
       if (that.clients[id]) return
       onFire()
     })
+    timer.onFire = onFire
     map.set(id, timer)
   }
 
