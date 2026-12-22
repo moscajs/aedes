@@ -2020,3 +2020,19 @@ test('MQTT 5.0 restoring a stored $share filter removes it from persistence', as
   })
   t.assert.ok(true, 'refused $share filter left the store')
 })
+
+// [MQTT-3.8.3-3] a no-local subscription doesn't raise the QoS of the client's own publish [MQTT-3.3.5-1]
+test('MQTT 5.0 no-local subscription is left out of the overlap QoS for own publishes', async (t) => {
+  t.plan(2)
+  const { port } = await createServerAndConnect(t)
+  const c = rawClient(t, port)
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'nl-overlap', clean: true, keepalive: 0 })
+  await c.next()
+  c.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'a/#', qos: 2, nl: true }, { topic: 'a/b', qos: 0 }] })
+  await c.next()
+  c.send({ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos: 1, messageId: 2 })
+  const packets = [await c.next(), await c.next()]
+  const delivered = packets.find(p => p.cmd === 'publish')
+  t.assert.equal(delivered.topic, 'a/b')
+  t.assert.equal(delivered.qos, 0, 'only the QoS 0 subscription may deliver it')
+})

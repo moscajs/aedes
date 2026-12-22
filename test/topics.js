@@ -8,7 +8,7 @@ import {
   nextPacket,
   subscribe,
 } from './helper.js'
-import { topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
+import { cappedQoS, topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
 
 test('validation of `null` topic', (t) => {
   // issue #780
@@ -362,6 +362,21 @@ test('topicMatches follows the MQTT topic filter rules', (t) => {
   ]
   for (const [filter, topic, expected] of cases) {
     t.assert.equal(topicMatches(filter, topic), expected, `${filter} vs ${topic}`)
+  }
+})
+
+test('cappedQoS caps at the highest matching grant', (t) => {
+  const subs = { 'a/b': { qos: 0 }, 'a/+': { qos: 1 }, 'x/#': { qos: 2 }, 'n/#': { qos: 2, nl: true }, 'n/b': {} }
+  const cases = [
+    ['a/b', 2, false, 1, 'exact QoS 0 + wildcard QoS 1'],
+    ['a/b', 1, false, 1, 'stops at the publish QoS'],
+    ['x/y', 1, false, 1, 'grant above the publish QoS'],
+    ['z', 2, false, 2, 'no match leaves it uncapped'],
+    ['n/b', 2, false, 2, 'no-local counts for other clients'],
+    ['n/b', 2, true, 0, 'no-local skipped for own publish, missing qos is 0']
+  ]
+  for (const [topic, qos, skipNoLocal, expected, name] of cases) {
+    t.assert.equal(cappedQoS(subs, topic, qos, skipNoLocal), expected, name)
   }
 })
 

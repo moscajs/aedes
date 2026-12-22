@@ -342,13 +342,11 @@ for (const filter of ['hello/#', 'hello/+', '#']) {
 
 // [MQTT-3.3.5-1] a retained message matching several filters of one SUBSCRIBE gets the highest granted QoS
 // and only the filters of that SUBSCRIBE count, not earlier subscriptions
-for (const { earlier, subs, qos } of [
-  { subs: [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/+', qos: 2 }], qos: 1 },
-  { earlier: { topic: 'hello/+', qos: 2 }, subs: [{ topic: 'hello/world', qos: 0 }], qos: 0 }
+for (const { name, pubQoS, earlier, subs, qos } of [
+  { name: 'hello/world QoS 0 + hello/+ QoS 1', pubQoS: 2, subs: [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/+', qos: 1 }], qos: 1 },
+  { name: 'after hello/+ QoS 2, hello/world QoS 0', pubQoS: 1, earlier: { topic: 'hello/+', qos: 2 }, subs: [{ topic: 'hello/world', qos: 0 }], qos: 0 }
 ]) {
-  const name = (earlier ? `after ${earlier.topic} QoS ${earlier.qos}, ` : '') +
-    subs.map(s => `${s.topic} QoS ${s.qos}`).join(' + ')
-  test(`${name} receive a QoS 1 retained message at QoS ${qos}`, async (t) => {
+  test(`${name} receive a QoS ${pubQoS} retained message at QoS ${qos}`, async (t) => {
     const publisher = await createAndConnect(t)
     const broker = publisher.broker
 
@@ -356,7 +354,7 @@ for (const { earlier, subs, qos } of [
       cmd: 'publish',
       topic: 'hello/world',
       payload: 'world',
-      qos: 1,
+      qos: pubQoS,
       retain: true,
       messageId: 42
     })
