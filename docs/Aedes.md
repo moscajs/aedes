@@ -458,6 +458,8 @@ Invoked when
 1. restore subscriptions in non-clean session.
 2. incoming client [`SUBSCRIBE`][SUBSCRIBE]
 
+When a filter repeats in one `SUBSCRIBE`, only its last occurrence reaches `authorizeSubscribe`. The decision applies to every occurrence, with each grant capped at the QoS requested for that occurrence.
+
 A client's `SUBSCRIBE` and `UNSUBSCRIBE` packets, and server-side [`client.subscribe()`](./Client.md#clientsubscribe-subscriptions-callback) and [`client.unsubscribe()`](./Client.md#clientunsubscribe-unsubscriptions-callback) calls for it, are handled one at a time, in arrival order, as in Mosquitto, EMQX and VerneMQ. A slow `authorizeSubscribe` or persistence write therefore also delays packets from that client's later reads, including `PUBLISH`; other clients are not affected. Do not wait for a `client.subscribe()` or `client.unsubscribe()` callback of the same client from here: that call runs after the current one, so waiting for it never ends. Calling it without waiting is fine.
 
 `subscription` is a dictionary object like `{ topic: hello, qos: 0 }`.

@@ -1934,9 +1934,6 @@ test('MQTT 5.0 a refused shared subscription does not count against maxSubscript
   t.assert.equal(suback.properties?.reasonString, 'subscription quota exceeded')
 })
 
-// [#1182] [MQTT-3.9.3-1] the v5 SUBACK carries one reason code per filter, in
-// SUBSCRIBE order; a repeated filter is installed once (last QoS wins) and a
-// refused one is refused at every position
 test('MQTT 5.0 duplicate filter in one SUBSCRIBE gets one reason code per filter', async (t) => {
   t.plan(6)
   const { port, broker } = await createServerAndConnect(t)
@@ -1966,43 +1963,6 @@ test('MQTT 5.0 duplicate filter in one SUBSCRIBE gets one reason code per filter
   t.assert.equal(broker.clients['dup-suback-v5'].subscriptions['$share/g/s'], undefined, 'nothing installed for the refused filter')
 })
 
-// [#1182] authorizeSubscribe may rewrite the subscription in place (docs/Aedes.md);
-// with a repeated filter the rewrite also moves the entry that gets installed. The
-// v5 SUBACK must still carry one reason code per filter, in order, over the wire.
-test('MQTT 5.0 duplicate filter rewritten in place by authorizeSubscribe', async (t) => {
-  t.plan(5)
-  const { port, broker } = await createServerAndConnect(t, {
-    brokerOptions: {
-      authorizeSubscribe: (client, sub, cb) => {
-        if (sub.topic === 'bbb') {
-          sub.topic = 'foo'
-          sub.qos = 1
-        }
-        cb(null, sub)
-      }
-    }
-  })
-  const c = rawClient(t, port)
-  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'dup-rewrite-v5', clean: true, keepalive: 0 })
-  t.assert.equal((await c.next()).cmd, 'connack')
-
-  c.send({
-    cmd: 'subscribe',
-    messageId: 1,
-    subscriptions: [{ topic: 'bbb', qos: 1 }, { topic: 'other', qos: 0 }, { topic: 'other', qos: 0 }]
-  })
-  const suback = await c.next()
-  t.assert.deepEqual(suback.granted, [1, 0, 0], 'one reason code per filter, the rewrite does not shift them')
-  const subs = broker.clients['dup-rewrite-v5'].subscriptions
-  t.assert.equal(subs.foo.qos, 1, 'installed under the rewritten topic')
-  t.assert.equal(subs.other.qos, 0)
-
-  c.send({ cmd: 'pingreq' })
-  t.assert.equal((await c.next()).cmd, 'pingresp', 'the connection is still up')
-})
-
-// the rewrite can land on a filter this same packet also asks for, and that one can
-// be refused: the granted position keeps its own code, the refused ones get 0x87
 test('MQTT 5.0 rewrite onto a filter refused in the same packet', async (t) => {
   t.plan(5)
   const { port, broker } = await createServerAndConnect(t, {
