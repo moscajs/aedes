@@ -753,6 +753,24 @@ for (const ele of [
   })
 }
 
+// Node.js 26 read(null) returns one buffered chunk per call (#1181)
+test('connect when the CONNECT packet arrives split into several buffered chunks', async (t) => {
+  t.plan(2)
+
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const s = setup(broker)
+  // queue every chunk before the first 'readable' event fires
+  for (const byte of ['10', '11', '00', '04', '4D', '51', '54', '54', '04', '02', '00', '00', '00', '05', '73', '70', '6C', '69', '74']) {
+    rawWrite(s, byte)
+  }
+
+  const connack = await withTimeout(nextPacket(s), 1000, null)
+  t.assert.equal(connack?.cmd, 'connack', 'CONNACK received')
+  t.assert.equal(connack?.returnCode, 0, 'connection accepted')
+})
+
 // websocket based connections
 test('websocket clients have access to the request object', async (t) => {
   t.plan(3)
