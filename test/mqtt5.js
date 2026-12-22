@@ -5,6 +5,7 @@ import { createServer, createConnection } from 'node:net'
 import mqtt from 'mqtt'
 import { generate, parser as createParser } from 'mqtt-packet'
 import { Aedes } from '../aedes.js'
+import { dropAndHoldClose } from './helper.js'
 
 // Spin up a real TCP server backed by aedes and return a helper to connect
 // MQTT 5.0 clients to it. Exercises the full wire protocol (properties,
@@ -303,6 +304,97 @@ test('MQTT 5.0 session takeover sends DISCONNECT 0x8E to the old connection', as
 
   const [packet] = await disconnected
   t.assert.equal(packet.reasonCode, 0x8E, 'old connection told session taken over')
+})
+
+test('MQTT 5.0 a stale close does not evict or wipe the session of a newer same-id client', async (t) => {
+  const { broker, connect } = await createServerAndConnect(t)
+
+  const a = connect({ clientId: 'dup', clean: true, reconnectPeriod: 0, properties: { sessionExpiryInterval: 0 } })
+  await once(a, 'connect')
+  await a.subscribeAsync('a/topic')
+  const aClient = broker.clients.dup
+
+  const release = await dropAndHoldClose(broker, aClient)
+
+  const b = connect({ clientId: 'dup', clean: false, reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 } })
+  await once(b, 'connect')
+  await b.subscribeAsync('b/topic', { qos: 1 })
+  const bClient = broker.clients.dup
+  t.assert.notEqual(bClient, aClient)
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  const [gone] = await aDisconnected
+  t.assert.equal(gone, aClient)
+  t.assert.equal(broker.clients.dup, bClient, 'B still registered')
+  t.assert.equal(broker.connectedClients, 1)
+  const subs = await broker.persistence.subscriptionsByClient({ id: 'dup' })
+  t.assert.deepEqual(subs?.map(s => s.topic), ['b/topic'], "B's persisted session survives")
+})
+
+test('MQTT 5.0 a stale close does not arm a session expiry under a newer same-id client', async (t) => {
+  const { broker, connect } = await createServerAndConnect(t)
+
+  const a = connect({ clientId: 'dup', reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 } })
+  await once(a, 'connect')
+  await a.subscribeAsync('a/topic')
+  const release = await dropAndHoldClose(broker, broker.clients.dup)
+
+  const b = connect({ clientId: 'dup', clean: false, reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 } })
+  await once(b, 'connect')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  await aDisconnected
+  t.assert.equal(broker.expiringSessions.has('dup'), false, 'no expiry timer while B is online')
+})
+
+test('MQTT 5.0 a stale close does not arm its delayed will under a newer same-id client', async (t) => {
+  const { broker, connect } = await createServerAndConnect(t)
+
+  const a = connect({
+    clientId: 'dup',
+    reconnectPeriod: 0,
+    properties: { sessionExpiryInterval: 300 },
+    will: { topic: 'will/a', payload: 'a', qos: 0, retain: false, properties: { willDelayInterval: 60 } }
+  })
+  await once(a, 'connect')
+  await a.subscribeAsync('a/topic')
+  const aClient = broker.clients.dup
+  const release = await dropAndHoldClose(broker, aClient)
+
+  const b = connect({ clientId: 'dup', clean: false, reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 } })
+  await once(b, 'connect')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  await aDisconnected
+  t.assert.equal(broker.delayedWills.has('dup'), false, 'no delayed will while B is online [MQTT-3.1.3-9]')
+})
+
+test('MQTT 5.0 a stale close does not cancel the delayed will of a newer client that already left', async (t) => {
+  const { broker, connect } = await createServerAndConnect(t)
+  const will = (topic, willDelayInterval) => ({ topic, payload: topic, qos: 0, retain: false, properties: { willDelayInterval } })
+
+  const a = connect({ clientId: 'dup', reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 }, will: will('will/a', 60) })
+  await once(a, 'connect')
+  await a.subscribeAsync('a/topic')
+  const aClient = broker.clients.dup
+  const release = await dropAndHoldClose(broker, aClient)
+
+  const b = connect({ clientId: 'dup', reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 }, will: will('will/b', 1) })
+  await once(b, 'connect')
+  const bClient = broker.clients.dup
+  const bDisconnected = once(broker, 'clientDisconnect')
+  bClient.conn.destroy()
+  await bDisconnected
+
+  const willB = new Promise(resolve => broker.on('publish', (packet) => {
+    if (packet.topic === 'will/b') resolve(true)
+  }))
+  release()
+  const fired = await Promise.race([willB, delay(3000, false)])
+  t.assert.equal(fired, true, "B's delayed will still fires after A's stale close")
 })
 
 test('MQTT 5.0 will delay interval defers the will, then publishes it', async (t) => {

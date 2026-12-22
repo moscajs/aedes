@@ -2,11 +2,14 @@ import { test } from 'node:test'
 import { once } from 'node:events'
 import {
   checkNoPacket,
+  connect,
   createAndConnect,
   delay,
+  dropAndHoldClose,
   nextPacket,
   rawWrite,
   setup,
+  subscribe,
   withTimeout
 } from './helper.js'
 import http from 'node:http'
@@ -752,6 +755,98 @@ for (const ele of [
     ])
   })
 }
+
+test('a stale close of the old connection does not evict a newer client with the same id', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup' } })
+  await subscribe(t, a, 'foo', 0)
+
+  const release = await dropAndHoldClose(broker, a.client)
+  t.assert.equal(a.client.closed, true, 'old close started')
+
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup' } })
+  t.assert.equal(broker.clients.dup, b.client, 'new client registered')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  const [gone] = await aDisconnected
+  t.assert.equal(gone, a.client, 'old client still reports clientDisconnect')
+  t.assert.equal(broker.clients.dup, b.client, 'new client still registered')
+  t.assert.equal(b.client.closed, false)
+  t.assert.equal(broker.connectedClients, 1)
+  t.assert.equal(Object.keys(broker.clients).length, 1)
+})
+
+test('a takeover keeps the stored will of the new same-id client', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  const will = (topic) => ({ topic, payload: Buffer.from(topic), qos: 0, retain: false })
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup', will: will('will/a') } })
+
+  const willA = new Promise(resolve => broker.on('publish', (packet) => {
+    if (packet.topic === 'will/a') resolve()
+  }))
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup', will: will('will/b') } })
+  await willA
+  await delay(10)
+  t.assert.equal(broker.clients.dup, b.client)
+  const stored = await broker.persistence.getWill({ id: 'dup' })
+  t.assert.equal(stored?.topic, 'will/b', "B's stored will survives A's takeover close")
+})
+
+test('a stale close publishes its own will but keeps the stored will of the newer same-id client', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  const will = (topic) => ({ topic, payload: Buffer.from(topic), qos: 0, retain: false })
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup', will: will('will/a') } })
+  await subscribe(t, a, 'foo', 0)
+  const release = await dropAndHoldClose(broker, a.client)
+
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup', will: will('will/b') } })
+
+  const willA = new Promise(resolve => broker.on('publish', (packet) => {
+    if (packet.topic === 'will/a') resolve()
+  }))
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  await Promise.all([willA, aDisconnected])
+  await delay(10)
+  const stored = await broker.persistence.getWill({ id: 'dup' })
+  t.assert.equal(stored?.topic, 'will/b', "B's stored will survives A's close")
+})
+
+test('a stale clean close keeps the QoS 2 dedup state of the newer persistent same-id client', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup', clean: true } })
+  await subscribe(t, a, 'foo', 0)
+  const release = await dropAndHoldClose(broker, a.client)
+
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup', clean: false } })
+  b.inStream.write({ cmd: 'publish', topic: 'q2', payload: 'x', qos: 2, messageId: 7 })
+  const { value: pubrec } = await b.outStream.next()
+  t.assert.equal(pubrec.cmd, 'pubrec')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  await aDisconnected
+  await delay(10)
+  const stored = await broker.persistence.incomingGetPacket({ id: 'dup' }, { messageId: 7 })
+  t.assert.equal(stored.messageId, 7, "B's dedup entry survives A's clean close")
+})
 
 // websocket based connections
 test('websocket clients have access to the request object', async (t) => {
