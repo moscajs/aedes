@@ -591,3 +591,61 @@ test('close() flushes pending drain callbacks with error', { skip: shouldSkip },
 
   broker.close()
 })
+
+for (const drainTimeout of [0, 5000]) {
+  test(`close() fails a parked QoS 1 write with drainTimeout ${drainTimeout}`, { skip: shouldSkip }, async (t) => {
+    const broker = await Aedes.createBroker({ drainTimeout })
+    t.after(() => broker.close())
+
+    const client = createMockedClient(broker, `parked-${drainTimeout}`)
+    t.after(() => client.destroy())
+    await delay(50)
+    client.clientSide.write(mqttPacket.generate({
+      cmd: 'subscribe',
+      messageId: 1,
+      subscriptions: [{ topic: 'test/#', qos: 1 }]
+    }))
+    await delay(50)
+
+    const aedesClient = broker.clients[`parked-${drainTimeout}`]
+    const clientError = new Promise(resolve => {
+      broker.once('clientError', (c, err) => resolve(err))
+    })
+
+    // The write parks in waitForDrain and drain never comes
+    client.setBlocked(true)
+    const published = new Promise(resolve => {
+      broker.publish({ topic: 'test/parked', payload: Buffer.from('x'), qos: 1 }, resolve)
+    })
+    await delay(50)
+
+    aedesClient.close()
+
+    const err = await Promise.race([clientError, delay(2000, null)])
+    t.assert.ok(err, 'clientError must fire')
+    t.assert.strictEqual(err.message, 'connection closed')
+    t.assert.strictEqual(await Promise.race([published.then(() => 'done'), delay(2000, 'timeout')]), 'done',
+      'publish must complete')
+  })
+}
+
+test('drainTimeout 0: a normal drain completes parked writes without error', { skip: shouldSkip }, async (t) => {
+  const [client, server] = duplexPair()
+  const broker = new Aedes({ drainTimeout: 0 })
+  t.after(() => {
+    client.destroy()
+    broker.close()
+  })
+  const aedesClient = broker.handle(server)
+
+  const results = []
+  aedesClient.waitForDrain((err) => results.push(err))
+  aedesClient.waitForDrain((err) => results.push(err))
+  t.assert.strictEqual(server.listenerCount('drain'), 1, 'one drain listener per wait cycle')
+
+  server.emit('drain')
+  await new Promise(resolve => setImmediate(resolve))
+
+  t.assert.deepStrictEqual(results, [null, null], 'callbacks complete with no error')
+  t.assert.strictEqual(server.listenerCount('drain'), 0, 'listener removed after drain')
+})
