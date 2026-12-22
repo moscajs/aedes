@@ -1,9 +1,11 @@
 import { test } from 'node:test'
 import { once } from 'node:events'
 import {
+  checkNoPacket,
   connect,
   createAndConnect,
   delay,
+  rawWrite,
   setup,
 } from './helper.js'
 import memory from 'aedes-persistence'
@@ -178,6 +180,211 @@ test('deliver old will without authorization in case of a crash', async (t) => {
   const received = willsFromBroker(broker)
   await delay(10) // give Aedes some time to process to ensure that no will is send
   t.assert.equal(received.length, 0, 'no will has been delivered')
+})
+
+test('retires refused dead-broker wills without errors or blocking other wills', async (t) => {
+  t.plan(4)
+
+  const persistence = await memorySetup({ id: 'anotherBroker' })
+  const will = { payload: Buffer.from('last will'), qos: 0, retain: false }
+
+  // stored by an older broker that did not validate will topics at CONNECT
+  const refused = ['deep/a/b/c', 'wild/#']
+  // more refused wills than one cleanup batch (16), queued ahead of the good one
+  for (let i = 0; i < 16; i++) refused.push(`$SYS/refused/${i}`)
+  for (const [i, topic] of refused.entries()) {
+    await persistence.putWill({ id: `refused${i}` }, { ...will, topic })
+  }
+  await persistence.putWill({ id: 'good' }, { ...will, topic: 'mywill' })
+
+  const broker = await Aedes.createBroker({ persistence, heartbeatInterval: 10, maxTopicLevels: 3 })
+  t.after(() => broker.close())
+  const errors = []
+  broker.on('error', err => errors.push(err))
+
+  const received = willsFromBroker(broker)
+  await delay(100) // give Aedes some time to process the wills
+
+  t.assert.equal(received.length, 1, 'only the good will is delivered')
+  t.assert.equal(received[0].topic, 'mywill', 'the good will topic matches')
+  const leftovers = await Promise.all(refused.map((_, i) => persistence.getWill({ id: `refused${i}` })))
+  t.assert.deepEqual(leftovers.filter(Boolean), [], 'every refused will is removed from persistence')
+  t.assert.deepEqual(errors, [], 'a refused will is not reported as a broker error')
+})
+
+test('retires a dead-broker will whose authorizer errors, without reporting it', async (t) => {
+  t.plan(3)
+
+  const persistence = await memorySetup({ id: 'anotherBroker' })
+  await persistence.putWill({ id: 'throws' }, { topic: 'mywill', payload: Buffer.from('a'), qos: 0, retain: false })
+
+  const broker = await Aedes.createBroker({
+    persistence,
+    heartbeatInterval: 10,
+    authorizePublish: (client, packet, callback) => {
+      throw new Error('authorizer bug')
+    }
+  })
+  t.after(() => broker.close())
+  const errors = []
+  broker.on('error', err => errors.push(err))
+
+  const received = willsFromBroker(broker)
+  await delay(100) // give Aedes some time to process the will
+
+  t.assert.equal(received.length, 0, 'the will is not delivered')
+  t.assert.equal(await persistence.getWill({ id: 'throws' }), undefined, 'the will is retired')
+  t.assert.deepEqual(errors, [], 'the authorizer error is not reported as a broker error')
+})
+
+test('retires a dead-broker will whose topic authorizePublish makes too deep', async (t) => {
+  t.plan(2)
+
+  const persistence = await memorySetup({ id: 'anotherBroker' })
+  await persistence.putWill({ id: 'deep' }, { topic: 'a/b/c', payload: Buffer.from('a'), qos: 0, retain: false })
+  const broker = await Aedes.createBroker({
+    persistence,
+    heartbeatInterval: 10,
+    maxTopicLevels: 3,
+    authorizePublish: (client, packet, callback) => {
+      packet.topic = 'tenant/' + packet.topic
+      callback(null)
+    }
+  })
+  t.after(() => broker.close())
+  const errors = []
+  broker.on('error', err => errors.push(err))
+  await delay(100)
+
+  t.assert.equal(await persistence.getWill({ id: 'deep' }), undefined, 'the will is retired')
+  t.assert.deepEqual(errors, [], 'no broker error')
+})
+
+test('publishes a dead-broker will without its will delay interval', async (t) => {
+  t.plan(1)
+
+  const persistence = await memorySetup({ id: 'broker1' })
+  await persistence.putWill({ id: 'delayed' }, {
+    topic: 'delayed',
+    payload: Buffer.from('last will'),
+    qos: 0,
+    retain: false,
+    properties: { willDelayInterval: 60, contentType: 'text/plain' }
+  })
+
+  const broker = await Aedes.createBroker({ persistence, heartbeatInterval: 10 })
+  t.after(() => broker.close())
+
+  const packet = await new Promise(resolve => {
+    broker.mq.on('delayed', (packet, done) => { resolve(packet); done() })
+  })
+  t.assert.deepEqual({ ...packet.properties }, { contentType: 'text/plain' })
+})
+
+test('keeps the dead-broker wills it could not publish because it was closing', async (t) => {
+  t.plan(2)
+
+  const persistence = await memorySetup({ id: 'anotherBroker' })
+  await persistence.putWill({ id: 'pending' }, { topic: 'mywill', payload: Buffer.from('a'), qos: 0, retain: false })
+  const asked = Promise.withResolvers()
+  const answer = Promise.withResolvers()
+  const broker = await Aedes.createBroker({
+    persistence,
+    heartbeatInterval: 10,
+    authorizePublish: (client, packet, callback) => {
+      asked.resolve()
+      answer.promise.then(() => callback(null))
+    }
+  })
+  const errors = []
+  broker.on('error', err => errors.push(err))
+  await asked.promise
+  await new Promise(resolve => broker.close(resolve))
+  answer.resolve()
+  await delay(20)
+
+  t.assert.ok(await persistence.getWill({ id: 'pending' }), 'another broker can still publish the will')
+  t.assert.deepEqual(errors, [], 'no broker error')
+})
+
+test('reports every dead-broker will that fails to publish, while the store is still being read', async (t) => {
+  t.plan(2)
+
+  const persistence = await memorySetup({ id: 'anotherBroker' })
+  for (const id of ['one', 'two', 'three']) {
+    await persistence.putWill({ id }, { topic: id, payload: Buffer.from('a'), qos: 0, retain: true })
+  }
+  persistence.storeRetained = async packet => { throw new Error(packet.topic) }
+  const streamWill = persistence.streamWill.bind(persistence)
+  // slower than the failures, as a remote store can be
+  persistence.streamWill = async function * (brokers) {
+    for await (const will of streamWill(brokers)) {
+      yield will
+      await delay(20)
+    }
+  }
+  // a single sweep, after 200 ms
+  const broker = await Aedes.createBroker({ persistence, heartbeatInterval: 50 })
+  t.after(() => broker.close())
+  const errors = []
+  broker.on('error', err => errors.push(err))
+  await delay(330)
+
+  t.assert.deepEqual(
+    errors.map(({ message, clientId, brokerId, topic }) => [message, clientId, brokerId, topic]).sort(),
+    ['one', 'three', 'two'].map(id => [id, id, 'anotherBroker', id])
+  )
+  const left = await Promise.all(['one', 'two', 'three'].map(id => persistence.getWill({ id })))
+  t.assert.deepEqual(left.filter(Boolean), [], 'every will is retired')
+})
+
+// [MQTT-4.7.1-1], [MQTT-4.7.3-1], [MQTT-3.1.4-1]
+test('rejects a CONNECT whose will topic is not a valid topic name', async (t) => {
+  const connectWithWill = topic => s => s.inStream.write({
+    cmd: 'connect',
+    protocolId: 'MQTT',
+    protocolVersion: 4,
+    clean: true,
+    clientId: 'bad-will',
+    keepalive: 0,
+    will: { topic, payload: Buffer.from('x'), qos: 0, retain: true }
+  })
+  const invalid = [
+    // mqtt-packet will not generate an empty will topic, but parses one
+    ['empty topic not allowed in will', s => rawWrite(s,
+      '10 19 00 04 4D 51 54 54 04 26 00 00 00 08 62 61 64 2D 77 69 6C 6C 00 00 00 01 78')],
+    ['# is not allowed in will', connectWithWill('a/#')],
+    ['+ is not allowed in will', connectWithWill('a/+/b')],
+    ['topic has too many levels', connectWithWill('a/b/c/d')]
+  ]
+  for (const [message, send] of invalid) {
+    await t.test(message, async (t) => {
+      t.plan(4)
+
+      const broker = await Aedes.createBroker({ maxTopicLevels: 3 })
+      t.after(() => broker.close())
+      const s = setup(broker)
+
+      const [[, err]] = await Promise.all([
+        once(broker, 'connectionError'),
+        checkNoPacket(t, s),
+        send(s)
+      ])
+      t.assert.equal(err.message, message, 'the connection is closed with the topic error')
+      t.assert.equal(await broker.persistence.getWill({ id: 'bad-will' }), undefined, 'the will is not stored')
+      t.assert.equal(broker.connectedClients, 0, 'the client is not connected')
+    })
+  }
+})
+
+test('accepts a will topic exactly maxTopicLevels deep', async (t) => {
+  t.plan(1)
+
+  const s = await createAndConnect(t, {
+    broker: { maxTopicLevels: 3 },
+    connect: { will: { topic: 'a/b/c', payload: Buffer.from('x'), qos: 0, retain: false } }
+  })
+  t.assert.ok(await s.broker.persistence.getWill({ id: s.client.id }), 'the will is stored')
 })
 
 test('delete old broker', async (t) => {
@@ -487,7 +694,7 @@ test('handle will publish error', async (t) => {
 })
 
 test('handle will publish error 2', async (t) => {
-  t.plan(1)
+  t.plan(2)
 
   const will = {
     topic: 'mywill',
@@ -514,4 +721,5 @@ test('handle will publish error 2', async (t) => {
 
   const [err] = await once(broker, 'error')
   t.assert.equal('Throws error', err.message, 'throws error')
+  t.assert.equal(await persistence.getWill({ id: 'myClientId42' }), undefined, 'the failed will is retired')
 })

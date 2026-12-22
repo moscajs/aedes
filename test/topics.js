@@ -8,7 +8,7 @@ import {
   nextPacket,
   subscribe,
 } from './helper.js'
-import { topicLevelCount, validateTopic } from '../lib/utils.js'
+import { cappedQoS, topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
 
 test('validation of `null` topic', (t) => {
   // issue #780
@@ -209,7 +209,6 @@ test('Overlapped topics with same QoS', async (t) => {
 })
 
 // [MQTT-3.3.5-1]
-// FIXME: The broker currently delivers at first subscription's QoS (0), not max QoS (2)
 test('deliver overlapped topics respecting the maximum QoS of all the matching subscriptions - QoS 0 publish', async (t) => {
   t.plan(4)
 
@@ -232,7 +231,6 @@ test('deliver overlapped topics respecting the maximum QoS of all the matching s
 })
 
 // [MQTT-3.3.5-1]
-// FIXME: The broker currently delivers at first subscription's QoS (0), not max QoS (2)
 test('deliver overlapped topics respecting the maximum QoS of all the matching subscriptions - QoS 2 publish', async (t) => {
   t.plan(8)
 
@@ -242,13 +240,12 @@ test('deliver overlapped topics respecting the maximum QoS of all the matching s
     { topic: 'hello/#', qos: 2 }]
   const { messageId, ...pubPacket } = await subscribeMultipleAndPublish(t, publisher, subscriber, 2, sub)
 
-  // Broker currently delivers at first subscription's QoS (0), not max QoS (2)
   const expected = {
     ...pubPacket,
     payload: Buffer.from(pubPacket.payload),
-    qos: 0,
+    qos: 2,
     dup: false,
-    length: 18,
+    length: 20,
     retain: false
   }
 
@@ -295,6 +292,94 @@ test('Overlapped topics with QoS downgrade', async (t) => {
   t.assert.deepEqual(structuredClone(packet), expected, 'packet must match')
 })
 
+// [MQTT-3.3.5-1] a wildcard subscription caps the delivered QoS at its granted QoS
+for (const topic of ['hello/world', 'hello/#', 'hello/+', '#']) {
+  test(`QoS 2 publish is delivered at QoS 1 on a QoS 1 subscription to ${topic}`, async (t) => {
+    const { publisher, subscriber } = await createPubSub(t)
+    const { messageId, ...pubPacket } = await subscribeMultipleAndPublish(t, publisher, subscriber, 2, [{ topic, qos: 1 }])
+
+    const pubrec = await nextPacket(publisher)
+    t.assert.equal(pubrec.cmd, 'pubrec')
+
+    const packet = await nextPacket(subscriber)
+    delete packet.messageId
+    t.assert.deepEqual(structuredClone(packet), {
+      ...pubPacket,
+      payload: Buffer.from(pubPacket.payload),
+      qos: 1,
+      dup: false,
+      length: 20,
+      retain: false
+    }, 'packet must match')
+  })
+}
+
+// [MQTT-3.3.5-1] a lower-QoS subscription does not downgrade an overlapping higher-QoS one
+for (const sub of [
+  [{ topic: 'hello/#', qos: 1 }, { topic: 'hello/world', qos: 0 }],
+  [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/#', qos: 1 }],
+  [{ topic: 'hello/+', qos: 1 }, { topic: 'hello/world', qos: 0 }],
+  [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/+', qos: 1 }],
+  [{ topic: 'hello/#', qos: 0 }, { topic: '+/world', qos: 1 }]
+]) {
+  test(`overlapped ${sub.map(s => s.topic + ' QoS ' + s.qos).join(' + ')} deliver at QoS 1`, async (t) => {
+    const { publisher, subscriber } = await createPubSub(t)
+    const { messageId, ...pubPacket } = await subscribeMultipleAndPublish(t, publisher, subscriber, 1, sub)
+
+    const puback = await nextPacket(publisher)
+    t.assert.equal(puback.cmd, 'puback')
+
+    const packet = await nextPacket(subscriber)
+    delete packet.messageId
+    t.assert.deepEqual(structuredClone(packet), {
+      ...pubPacket,
+      payload: Buffer.from(pubPacket.payload),
+      qos: 1,
+      dup: false,
+      length: 20,
+      retain: false
+    }, 'packet must match')
+    await checkNoPacket(t, subscriber, 10)
+  })
+}
+
+test('topicMatches follows the MQTT topic filter rules', (t) => {
+  const cases = [
+    ['a/b', 'a/b', true],
+    ['a/b', 'a/c', false],
+    ['a/+', 'a/b', true],
+    ['a/+', 'a/b/c', false],
+    ['a/+', 'a/', true],
+    ['+/+', '/b', true],
+    ['a/#', 'a', true],
+    ['a/#', 'a/b/c', true],
+    ['a/#', 'b/c', false],
+    ['#', 'a/b', true],
+    ['a/b/c', 'a/b', false],
+    ['#', '$SYS/x', false],
+    ['+/x', '$SYS/x', false],
+    ['$SYS/#', '$SYS/x', true]
+  ]
+  for (const [filter, topic, expected] of cases) {
+    t.assert.equal(topicMatches(filter, topic), expected, `${filter} vs ${topic}`)
+  }
+})
+
+test('cappedQoS caps at the highest matching grant', (t) => {
+  const subs = { 'a/b': { qos: 0 }, 'a/+': { qos: 1 }, 'x/#': { qos: 2 }, 'n/#': { qos: 2, nl: true }, 'n/b': {} }
+  const cases = [
+    ['a/b', 2, false, 1, 'exact QoS 0 + wildcard QoS 1'],
+    ['a/b', 1, false, 1, 'stops at the publish QoS'],
+    ['x/y', 1, false, 1, 'grant above the publish QoS'],
+    ['z', 2, false, 2, 'no match leaves it uncapped'],
+    ['n/b', 2, false, 2, 'no-local counts for other clients'],
+    ['n/b', 2, true, 0, 'no-local skipped for own publish, missing qos is 0']
+  ]
+  for (const [topic, qos, skipNoLocal, expected, name] of cases) {
+    t.assert.equal(cappedQoS(subs, topic, qos, skipNoLocal), expected, name)
+  }
+})
+
 // GHSA-xxqp-5qx8-gj5q: a remote client could crash the broker by sending a
 // PUBLISH/SUBSCRIBE/UNSUBSCRIBE (or setting a Will) with a deeply nested topic.
 // qlobber (used by mqemitter and the persistence trie) throws a synchronous
@@ -311,19 +396,23 @@ test('topicLevelCount counts levels like qlobber splits them', (t) => {
 })
 
 test('publish to a topic with too many levels raises an error', async (t) => {
-  t.plan(3)
+  t.plan(4)
 
-  const s = await createAndConnect(t)
+  // persistent: closing a clean client would wipe what it stored
+  const s = await createAndConnect(t, { connect: { clean: false } })
   s.inStream.write({
     cmd: 'publish',
     topic: tooManyLevels,
-    payload: 'world'
+    payload: 'world',
+    qos: 2,
+    messageId: 42
   })
 
   const [client, err] = await once(s.broker, 'clientError')
   t.assert.ok(client, 'client is defined')
   t.assert.equal(err.message, 'topic has too many levels', 'raise an error')
   await checkNoPacket(t, s)
+  await t.assert.rejects(s.broker.persistence.incomingGetPacket(client, { messageId: 42 }), 'nothing is stored')
 })
 
 test('subscribe to a topic with too many levels raises an error', async (t) => {
@@ -360,16 +449,9 @@ test('broker.unsubscribe with too many levels errors instead of crashing', async
 test('a Will with too many levels does not crash the broker', async (t) => {
   t.plan(1)
 
-  const s = await createAndConnect(t, {
-    connect: {
-      will: {
-        topic: tooManyLevels,
-        payload: Buffer.from('bye'),
-        qos: 0,
-        retain: false
-      }
-    }
-  })
+  const s = await createAndConnect(t)
+  // set here because a CONNECT carrying it is rejected; the publish path must cope too
+  s.client.will = { topic: tooManyLevels, payload: Buffer.from('bye'), qos: 0, retain: false }
   // ungraceful disconnect triggers the Will publish
   s.conn.destroy()
   await delay(100)

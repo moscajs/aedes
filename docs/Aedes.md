@@ -47,6 +47,8 @@
   Versions 1.x and above require persistence to support async access,see [MIGRATION.md][MIGRATION] for details.
   - `queueLimit` `<number>` maximum number of queued messages before client session is established. If number of queued items exceeds, `connectionError` throws an error `Client queue limit reached`. __Default__: `42`
   - `maxInflightInbound` `<number>` broker-side hard cap on the number of inbound QoS 2 `PUBLISH` a single client may hold in flight (stored awaiting `PUBREL`). Bounds the per-client incoming persistence map so a client that keeps sending fresh QoS 2 message identifiers while withholding `PUBREL` cannot grow it toward the 16-bit messageId ceiling. Exceeding it emits `clientError` with `maxInflightInbound exceeded: <limit> inbound QoS 2 messages already awaiting PUBREL` and drops the connection; MQTT 3.1.1 has no reason code to send instead. v5 clients are held to `receiveMaximum` instead (see below), which never exceeds this cap. Counts packets, not bytes — pair it with a transport-level frame limit if you need a byte bound. `0` disables the cap and restores pre-1.1.3 behaviour, which is what GHSA-5jvp-3p2v-5qgf describes; a value that is not a non-negative integer falls back to the default rather than disabling it. __Default__: `1000`
+    - The cap applies per session, not per connection: packets a persistent client left awaiting `PUBREL` still count after it reconnects, for v5 clients too, even though the new `CONNACK` advertises the full `receiveMaximum`. Such a client gets `sessionPresent: true`, even without subscriptions, and frees the slots by sending the `PUBREL`s. The first time a connection reaches the limit, packets the persistence no longer holds stop counting; a failed read counts as missing. A clean connect with the same client id resets the count.
+    - The count is kept in this broker's memory. It starts empty after a restart, and brokers sharing a persistence each count only what they stored; `sessionPresent` for a session without subscriptions depends on it too. For the cap to hold, the persistence must implement `cleanIncoming`; without it, a clean connect resets the count while the packets stay stored.
   - `maxSubscriptions` `<number>` broker-side cap on the number of distinct topic filters per client. Set it to bound the per-client subscription map and the broker's routing trie, which a single unauthenticated connection can otherwise grow without bound — a remote denial of service (kernel OOM-kill or a CPU/GC death spiral; see GHSA-7rcr-g932-x8pv). `0` means unlimited, and so does any value that is not a non-negative integer (`Infinity` and numeric strings included). __Default__: `0`
     - Each `SUBSCRIBE` is checked filter by filter. A new filter that would take the client past `maxSubscriptions` gets the `SUBACK` failure code `0x80` (`128`), or `0x97` (Quota exceeded) for an MQTT 5.0 client, without calling `authorizeSubscribe`. There is no `clientError`, and the client stays connected. A packet may carry more filters than the cap: re-subscribing a held topic always passes and takes no extra slot, and a filter repeated in one packet counts once. Denied filters do not count, and unsubscribing frees a slot. A client's `SUBSCRIBE` and `UNSUBSCRIBE` packets are handled one at a time, so the count each packet is checked against is exact; an `authorizeSubscribe` that never calls back holds up that client's later packets.
     - The server-side `client.subscribe()` is capped the same way; see [client.subscribe](./Client.md#clientsubscribe-subscriptions-callback).
@@ -54,14 +56,14 @@
     - With an `authorizeSubscribe` that rewrites topics, the cap check looks up the topic the client sent while the subscription is stored under the rewritten one, so at the cap re-subscribing a rewritten filter is refused. The cap only holds if rewriting an already rewritten topic leaves it unchanged (`f(f(t)) = f(t)`): a plain prefix such as `'tenant/' + topic` fails this, and a client can then re-send its stored topics to grow past the cap. Make such a rewrite skip topics that already carry the prefix.
     - Regardless of this option, `$SYS/<aedes.id>/new/subscribes` lists only the subscriptions a `SUBSCRIBE` created or changed; see [Event: subscribe](#event-subscribe).
   - `maxClientsIdLength` option to override MQTT 3.1.0 clients Id length limit. __Default__: `23`
-  - `maxTopicLevels` `<number>` maximum number of levels (`/`-separated segments) allowed in a `PUBLISH`/`SUBSCRIBE`/`UNSUBSCRIBE` topic or in a client's Will topic. Topics exceeding this limit are rejected instead of being routed, which prevents a remote Denial of Service: the underlying router (`qlobber`, via `mqemitter` and the persistence trie) throws a synchronous `too many words` error past its own `max_words` limit, which would otherwise crash the broker process. The value is clamped to `1`–`100`: `100` is a hard ceiling because the bundled `mqemitter` and `aedes-persistence` build `qlobber` with its default `max_words` of `100` and aedes cannot raise it, so a higher value could not be honored safely. __Default__: `100`
+  - `maxTopicLevels` `<number>` maximum number of levels (`/`-separated segments) allowed in a `PUBLISH`/`SUBSCRIBE`/`UNSUBSCRIBE` topic or in a client's Will topic. Topics exceeding this limit are rejected instead of being routed (a `CONNECT` whose Will topic exceeds it, is empty or contains `+`/`#` is closed without a `CONNACK`, per MQTT-3.1.4-1, or with reason code `0x90` for MQTT 5.0), which prevents a remote Denial of Service: the underlying router (`qlobber`, via `mqemitter` and the persistence trie) throws a synchronous `too many words` error past its own `max_words` limit, which would otherwise crash the broker process. The value is clamped to `1`–`100`: `100` is a hard ceiling because the bundled `mqemitter` and `aedes-persistence` build `qlobber` with its default `max_words` of `100` and aedes cannot raise it, so a higher value could not be honored safely. __Default__: `100`
   - `heartbeatInterval` `<number>` an interval in millisconds at which server beats its health signal in `$SYS/<aedes.id>/heartbeat` topic. __Default__: `60000`
   - `id` `<string>` aedes broker unique identifier. __Default__: `uuidv4()`
   - `connectTimeout` `<number>` maximum waiting time in milliseconds waiting for a [`CONNECT`][CONNECT] packet. __Default__: `30000`
   - `keepaliveLimit` `<number>` maximum client keep alive time allowed, 0 means no limit. For MQTT 5.0 clients exceeding this, the broker sends a `Server Keep Alive` in the CONNACK and uses it instead of rejecting the connection. __Default__: `0`
   - `topicAliasMaximum` `<number>` MQTT 5.0 only. Maximum inbound Topic Alias value the broker accepts from a client, advertised in the CONNACK. `0` disables inbound topic aliases. __Default__: `0`
   - `maximumPacketSize` `<number>` MQTT 5.0 only. Maximum size in bytes of a packet the broker accepts, advertised in the CONNACK. Enforced: an oversized inbound frame is rejected as soon as its declared length is known — before the rest of its payload is buffered — with a `DISCONNECT` (reason code `0x95`, Packet too large) for connected v5 clients, or a dropped connection with a `connectionError`/`clientError` for pre-auth or v3/v4 clients. `0` means no limit. __Default__: `0`
-  - `receiveMaximum` `<number>` MQTT 5.0 only. Maximum number of in-flight QoS 1/2 PUBLISH packets advertised to the client in the CONNACK. Capped by `maxInflightInbound` (and by `65535`): `0`, or a larger value, advertises `maxInflightInbound` instead; nothing is advertised only when both are `0`. Enforced for inbound QoS 2: once a v5 client has this many QoS 2 `PUBLISH` stored awaiting `PUBREL`, a further fresh one emits `clientError` with `receiveMaximum exceeded: <limit> ...` and gets a `DISCONNECT` with reason code `0x93` (Receive Maximum exceeded). A value that is not a non-negative integer counts as `0`. __Default__: `0`
+  - `receiveMaximum` `<number>` MQTT 5.0 only. Maximum number of in-flight QoS 1/2 PUBLISH packets advertised to the client in the CONNACK. Capped by `maxInflightInbound` (and by `65535`): `0`, or a larger value, advertises `maxInflightInbound` instead; nothing is advertised only when both are `0`. Enforced for inbound QoS 2: once a v5 client has this many QoS 2 `PUBLISH` stored awaiting `PUBREL`, a further fresh one emits `clientError` with `receiveMaximum exceeded: <limit> ...` and gets a `DISCONNECT` with reason code `0x93` (Receive Maximum exceeded). Packets left from an earlier connection of the same session count too. A value that is not a non-negative integer counts as `0`. __Default__: `0`
   - `sessionExpiryIntervalLimit` `<number>` MQTT 5.0 only. Upper bound in seconds on the Session Expiry Interval a client may request. A larger requested value — including `0xFFFFFFFF` ("never expires") — is clamped to this, both in CONNECT and in a DISCONNECT that updates the interval. Bounds how long per-client session-expiry and will-delay timers (and their persisted session state) live, limiting memory accumulation from a single source cycling client identities. `0` means no cap. __Default__: `0`
   - `pendingSessionsLimit` `<number>` MQTT 5.0 only. Cap on the number of pending session-expiry entries (and, applied separately, delayed-will timers) the broker holds at once. A never-expiring (`0xFFFFFFFF`) session counts against this too, since it pins persisted state indefinitely. When the cap is reached, a newly disconnecting session is expired immediately and a new delayed will is published immediately, rather than retaining it — bounding memory under client-identity-cycling abuse without evicting already-pending entries. Each trip emits a [`sessionLimitReached`](#event-sessionlimitreached) event. Complements `sessionExpiryIntervalLimit` (which bounds duration). `0` means unlimited. __Default__: `0`
 
@@ -150,11 +152,13 @@ Emitted when the `client` registers itself to server. The `client` is not ready 
 
 Server publishes a SYS topic `$SYS/<aedes.id>/new/clients` to inform it registers the client into its registration pool. `client.id` is the payload.
 
+Nothing is sent to the client before its CONNACK. A [`client.publish`](./Client.md#clientpublish-packet-callback) made here is held until the CONNACK has been sent; a [`client.subscribe`](./Client.md#clientsubscribe-subscriptions-callback) takes effect at once, and only the packets it sends (SUBACK, retained messages) wait.
+
 ## Event: clientReady
 
 - `client` [`<Client>`](./Client.md)
 
-Emitted when the `client` has received all its offline messages and be initialized. The `client` [`connected`](./Client.md##clientconnected) state equals to `true` and is ready for processing incoming messages.
+Emitted when the `client` has received all its offline messages and be initialized. Packets the client sent right behind its CONNECT run before this event, with `client.connected` still `false`, and the event is not emitted if the client is gone by then. Set up per-client state in [`authenticate`](#handler-authenticate-client-username-password-callback) or the [`client`](#event-client) event, and pair `client`, not `clientReady`, with `clientDisconnect` to count clients. The `client` [`connected`](./Client.md##clientconnected) state equals to `true` and is ready for processing incoming messages.
 
 ## Event: clientDisconnect
 
@@ -216,7 +220,7 @@ Emitted when `client` sends a `PINGREQ`.
 
 Emitted when `client` successfully subscribe the `subscriptions` in server.
 
-`subscriptions` is an array of `{ topic: topic, qos: qos }`. The array excludes duplicated topics and includes negated subscriptions where `qos` equals to `128`. See more on [authorizeSubscribe](#handler-authorizesubscribe-client-subscription-callback)
+`subscriptions` is an array of `{ topic: topic, qos: qos }`. The array excludes duplicated topics and includes negated subscriptions where `qos` equals to `128`. If `authorizeSubscribe` changed a filter, `topic` is the filter it granted, not the one the client sent. See more on [authorizeSubscribe](#handler-authorizesubscribe-client-subscription-callback)
 
 Server publishes a SYS topic `$SYS/<aedes.id>/new/subscribes` to inform a client successfully subscribed to one or more topics. The payload is a JSON that has `clientId` and `subs` props. `subs` lists only the entries of `subscriptions` that created a subscription or changed an existing one (`qos`, `rh`, `rap` or `nl`); refused (`128`) and unchanged entries are left out, and nothing is published when no entry qualifies.
 
@@ -341,7 +345,9 @@ Invoked when server receives a valid [`CONNECT`][CONNECT] packet. The packet can
 
 `client` object is in default state. If invoked `callback` with no errors and `successful` be `true`, server will continue to establish a session.
 
-Any `error` will be raised in `connectionError` event.
+Any `error` will be raised in `connectionError` event. With `callback(null, false)` the connection is closed without a CONNACK and without any event, so pass an `error` if you need to see the rejection.
+
+Nothing is sent to the client until its CONNACK, which waits for this handler: do not wait for a [`client.publish`](./Client.md#clientpublish-packet-callback) or [`client.subscribe`](./Client.md#clientsubscribe-subscriptions-callback) callback before invoking `callback`.
 
 > __MQTT 5.0 server redirect:__ to redirect a v5 client to another server, reject the connection with an `error` carrying a `serverReference` (and optionally a `reasonCode`). The rejection CONNACK then carries reason code `0x9C` (Use another server; or `0x9D` Server moved when `error.reasonCode` is set to it) and the `serverReference` property. The same works from [`authenticate`](#handler-authenticate-client-username-password-callback), and mid-session via [`client.disconnect`](./Client.md#clientdisconnect-opts-callback) (DISCONNECT Server Reference is spec §3.14.2.2.5). Per §4.11 the `serverReference` may be a __space-separated list__ of `host[:port]` references (IPv6 literals bracketed, e.g. `[fe80::1]:1883`) — aedes passes the string through verbatim, so load-balancing across several targets already works. Because a Server Reference is only meaningful with a redirect reason code, the broker clamps the CONNACK code to `0x9C` (or `0x9D` when you set `error.reasonCode` to it) — any other `error.reasonCode` is ignored on the redirect path.
 >
@@ -388,6 +394,8 @@ If invoked `callback` with no errors and `successful` be `true`, server authenti
 
 If authenticated, server acknowledges a [`CONNACK`][CONNACK] with `returnCode=0`, otherwise `returnCode=5`. Users could define the value between `2` and `5` by defining a `returnCode` property in `error` object.
 
+Nothing is sent to the client until its CONNACK, which waits for this handler: do not wait for a [`client.publish`](./Client.md#clientpublish-packet-callback) or [`client.subscribe`](./Client.md#clientsubscribe-subscriptions-callback) callback before invoking `callback`.
+
 ```js
 aedes.authenticate = function (client, username, password, callback) {
   callback(null, username === 'matteo')
@@ -416,7 +424,7 @@ Invoked when
 1. publish LWT to all online clients
 2. incoming client publish
 
-`client` is `null` when aedes publishes obsolete LWT without connected clients
+`client` is `null` when aedes publishes obsolete LWT without connected clients. For an obsolete LWT any `error` passed to `callback` (or thrown synchronously) counts as a denial: the LWT is discarded silently, without being published, retried or reported.
 
 If invoked `callback` with no errors, server authorizes the packet otherwise emits `clientError` with `error`. If an `error` occurs the client connection will be closed, but no error is returned to the client (MQTT-3.3.5-2)
 
@@ -464,7 +472,7 @@ A client's `SUBSCRIBE` and `UNSUBSCRIBE` packets, and server-side [`client.subsc
 
 If invoked `callback` with no errors, server authorizes the packet otherwise emits `clientError` with `error`.
 
-In general user should not touch the `subscription` and pass to callback, but server gives an option to change the subscription on-the-fly.
+In general user should not touch the `subscription` and pass to callback, but server gives an option to change the subscription on-the-fly, by editing `subscription` or passing a new object. Retained messages are looked up with the changed filter.
 
 ```js
 aedes.authorizeSubscribe = function (client, sub, callback) {
@@ -479,6 +487,18 @@ aedes.authorizeSubscribe = function (client, sub, callback) {
   callback(null, sub)
 }
 ```
+
+On session restore the handler receives filters it may already have rewritten, so a rewrite must leave its own output unchanged:
+
+```js
+aedes.authorizeSubscribe = function (client, sub, callback) {
+  const prefix = 'tenant/'
+  const topic = sub.topic.startsWith(prefix) ? sub.topic : prefix + sub.topic
+  callback(null, { ...sub, topic })
+}
+```
+
+Otherwise the restored subscription is rewritten twice, and a stored filter that should no longer be allowed is not replaced. To check this, the handler is called once more with the granted filter before a stored one is replaced.
 
 To negate a subscription, set the subscription to `null`. Aedes ignores the negated subscription and the `qos` in `SubAck` is set to `128` (MQTT 3.1.1) based on [MQTT 3.11 spec](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/mqtt-v3.1.1.html#_Toc385349323). For an __MQTT 5.0__ client the SUBACK reason code is the more specific `0x87` (Not authorized) instead of the coarse `0x80`, and the SUBACK carries a broker-generated Reason String (e.g. `not authorized to subscribe`), gated by Request Problem Information:
 

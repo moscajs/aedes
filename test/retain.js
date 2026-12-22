@@ -11,6 +11,7 @@ import {
   publish,
   setup,
   subscribe,
+  subscribeMultiple,
 } from './helper.js'
 import { Aedes } from '../aedes.js'
 
@@ -229,6 +230,131 @@ test('subscriber will not receive retained messages when QoS is 128', async (t) 
   await checkNoPacket(t, subscriber, 10)
 })
 
+test('retained lookup uses a topic rewritten by authorizeSubscribe returning a new object', async (t) => {
+  const { broker, publisher, subscriber } = await createPubSub(t, {
+    subscriber: { clientId: 'eve' }
+  })
+  broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic.startsWith('private/')) {
+      return cb(null, { topic: 'public/' + client.id, qos: sub.qos })
+    }
+    cb(null, sub)
+  }
+
+  await brokerPublish(publisher, {
+    topic: 'private/admin/token',
+    payload: 'S3CRET',
+    qos: 1,
+    retain: true,
+    messageId: 42
+  })
+  await brokerPublish(publisher, {
+    topic: 'public/eve',
+    payload: 'allowed',
+    qos: 1,
+    retain: true,
+    messageId: 43
+  })
+
+  const subscribeEvent = once(broker, 'subscribe')
+  await subscribe(t, subscriber, 'private/#', 1)
+  const [reported] = await subscribeEvent
+  t.assert.deepEqual(
+    reported.map(({ topic, qos }) => ({ topic, qos })),
+    [{ topic: 'public/eve', qos: 1 }],
+    'subscribe event reports the authorized filter'
+  )
+
+  const retained = await nextPacket(subscriber)
+  t.assert.equal(retained.topic, 'public/eve', 'only retained data under the authorized filter')
+  t.assert.equal(retained.payload.toString(), 'allowed')
+  t.assert.equal(retained.retain, true)
+
+  await checkNoPacket(t, subscriber, 20)
+})
+
+test('filters rewritten to the same topic deliver its retained message once', async (t) => {
+  const { broker, publisher, subscriber } = await createPubSub(t)
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, { topic: 'public/#', qos: sub.qos })
+  await brokerPublish(publisher, { topic: 'public/a', payload: 'once', qos: 0, retain: true })
+
+  await subscribeMultiple(t, subscriber, [{ topic: 'x', qos: 0 }, { topic: 'y', qos: 0 }], [0, 0])
+  t.assert.equal((await nextPacket(subscriber)).payload.toString(), 'once')
+  await checkNoPacket(t, subscriber, 20)
+})
+
+test('a rewritten filter is reported without changing the descriptor passed to client.subscribe()', async (t) => {
+  const { broker, subscriber } = await createPubSub(t, { subscriber: { clientId: 'eve' } })
+  broker.authorizeSubscribe = (client, sub, cb) => cb(null, { topic: 'public/' + client.id, qos: sub.qos })
+  const sysReport = new Promise(resolve => {
+    broker.mq.on(`$SYS/${broker.id}/new/subscribes`, (packet, cb) => {
+      resolve(JSON.parse(packet.payload.toString()))
+      cb()
+    })
+  })
+  const subscribeEvent = once(broker, 'subscribe')
+
+  // rh 2 skips the retained lookup, which must not affect what is reported
+  const descriptor = { topic: 'mine', qos: 0, rh: 2 }
+  await new Promise((resolve, reject) => {
+    subscriber.client.subscribe(descriptor, err => err ? reject(err) : resolve())
+  })
+
+  t.assert.deepEqual(descriptor, { topic: 'mine', qos: 0, rh: 2 })
+  t.assert.equal((await subscribeEvent)[0][0].topic, 'public/eve')
+  t.assert.equal((await sysReport).subs[0].topic, 'public/eve')
+})
+
+test('retained lookup follows per-filter authorizeSubscribe rewrites and denials', async (t) => {
+  const { broker, publisher, subscriber } = await createPubSub(t, {
+    subscriber: { clientId: 'eve' }
+  })
+  broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic === 'private/#') {
+      return cb(null, { topic: 'public/' + client.id, qos: sub.qos })
+    }
+    if (sub.topic === 'blocked/#') {
+      return cb(null, null)
+    }
+    cb(null, sub)
+  }
+
+  for (const [topic, payload, messageId] of [
+    ['private/admin/token', 'S3CRET', 42],
+    ['blocked/secret', 'DENIED', 43],
+    ['allowed/item', 'ok', 44]
+  ]) {
+    await brokerPublish(publisher, {
+      topic,
+      payload,
+      qos: 1,
+      retain: true,
+      messageId
+    })
+  }
+
+  const subscribeEvent = once(broker, 'subscribe')
+  await subscribeMultiple(t, subscriber, [
+    { topic: 'private/#', qos: 1 },
+    { topic: 'blocked/#', qos: 0 },
+    { topic: 'allowed/#', qos: 1 }
+  ], [1, 128, 1])
+  const [reported] = await subscribeEvent
+  t.assert.deepEqual(
+    reported.map(({ topic, qos }) => ({ topic, qos })),
+    [
+      { topic: 'public/eve', qos: 1 },
+      { topic: 'blocked/#', qos: 128 },
+      { topic: 'allowed/#', qos: 1 }
+    ]
+  )
+
+  const retained = await nextPacket(subscriber)
+  t.assert.equal(retained.topic, 'allowed/item')
+  t.assert.equal(retained.payload.toString(), 'ok')
+  await checkNoPacket(t, subscriber, 20)
+})
+
 // [MQTT-3.3.1-6]
 test('new QoS 0 subscribers receive QoS 0 retained messages when clean', async (t) => {
   t.plan(9)
@@ -306,6 +432,73 @@ test('new QoS 0 subscribers receive downgraded QoS 1 retained messages when clea
   await once(broker, 'closed')
   t.assert.equal(broker.counter, 9)
 })
+
+// [MQTT-3.3.5-1] a wildcard subscription caps retained messages at its granted QoS
+for (const filter of ['hello/#', 'hello/+', '#']) {
+  test(`new QoS 0 subscribers to ${filter} receive downgraded QoS 1 retained messages`, async (t) => {
+    const publisher = await createAndConnect(t)
+    const broker = publisher.broker
+
+    await publish(t, publisher, {
+      cmd: 'publish',
+      topic: 'hello/world',
+      payload: 'world',
+      qos: 1,
+      retain: true,
+      messageId: 42
+    })
+
+    const subscriber = setup(broker)
+    await connect(subscriber)
+    await subscribe(t, subscriber, filter, 0)
+    const packet = await nextPacket(subscriber)
+    delete packet.messageId
+    t.assert.deepEqual(structuredClone(packet), {
+      cmd: 'publish',
+      topic: 'hello/world',
+      payload: Buffer.from('world'),
+      qos: 0,
+      retain: true,
+      dup: false,
+      length: 18
+    }, 'packet must match')
+  })
+}
+
+// [MQTT-3.3.5-1] a retained message matching several filters of one SUBSCRIBE gets the highest granted QoS
+// and only the filters of that SUBSCRIBE count, not earlier subscriptions
+for (const { name, pubQoS, earlier, subs, qos } of [
+  { name: 'hello/world QoS 0 + hello/+ QoS 1', pubQoS: 2, subs: [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/+', qos: 1 }], qos: 1 },
+  { name: 'after hello/+ QoS 2, hello/world QoS 0', pubQoS: 1, earlier: { topic: 'hello/+', qos: 2 }, subs: [{ topic: 'hello/world', qos: 0 }], qos: 0 }
+]) {
+  test(`${name} receive a QoS ${pubQoS} retained message at QoS ${qos}`, async (t) => {
+    const publisher = await createAndConnect(t)
+    const broker = publisher.broker
+
+    await publish(t, publisher, {
+      cmd: 'publish',
+      topic: 'hello/world',
+      payload: 'world',
+      qos: pubQoS,
+      retain: true,
+      messageId: 42
+    })
+
+    const subscriber = setup(broker)
+    await connect(subscriber)
+    if (earlier) {
+      await subscribe(t, subscriber, earlier.topic, earlier.qos)
+      const first = await nextPacket(subscriber)
+      t.assert.equal(first.qos, 1, 'earlier subscription gets it at QoS 1')
+      subscriber.inStream.write({ cmd: 'puback', messageId: first.messageId })
+    }
+    await subscribeMultiple(t, subscriber, subs, subs.map(s => s.qos))
+    const packet = await nextPacket(subscriber)
+    t.assert.equal(packet.cmd, 'publish')
+    t.assert.equal(packet.retain, true)
+    t.assert.equal(packet.qos, qos)
+  })
+}
 
 // [MQTT-3.3.1-10]
 test('clean retained messages', async (t) => {
