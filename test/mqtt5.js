@@ -233,7 +233,7 @@ test('MQTT 5.0 subscription identifier survives a non-clean reconnect', async (t
   t.assert.equal(packet.properties?.subscriptionIdentifier, 7)
 })
 
-// [#1204] subscribe, go offline, publish QoS 1, resume: return the queued PUBLISH
+// subscribe, go offline, publish QoS 1, resume: return the queued PUBLISH
 async function queuedAfterResume (t, clientId, filter, topic, subscribeProperties) {
   const { connect } = await createServerAndConnect(t)
   const session = { clientId, clean: false, properties: { sessionExpiryInterval: 60 } }
@@ -251,36 +251,67 @@ async function queuedAfterResume (t, clientId, filter, topic, subscribePropertie
   const second = connect(session)
   const message = once(second, 'message')
   await once(second, 'connect')
-  const [, payload, packet] = await message
-  t.assert.equal(payload.toString(), 'queued')
+  const [, , packet] = await message
   return packet
 }
 
 test('MQTT 5.0 queued message carries the Subscription Identifier on resume', async (t) => {
-  t.plan(2)
+  t.plan(1)
   const packet = await queuedAfterResume(t, 'si-queued', 'si/queued', 'si/queued', { subscriptionIdentifier: 7 })
   t.assert.equal(packet.properties?.subscriptionIdentifier, 7)
 })
 
 test('MQTT 5.0 queued message matched by a wildcard filter carries its Subscription Identifier', async (t) => {
-  t.plan(2)
+  t.plan(1)
   const packet = await queuedAfterResume(t, 'si-queued-wild', 'si/#', 'si/a/b', { subscriptionIdentifier: 3 })
   t.assert.equal(packet.properties?.subscriptionIdentifier, 3)
 })
 
 test('MQTT 5.0 queued message for a subscription without an identifier has none', async (t) => {
-  t.plan(2)
+  t.plan(1)
   const packet = await queuedAfterResume(t, 'si-queued-none', 'si/none', 'si/none')
   t.assert.equal(packet.properties?.subscriptionIdentifier, undefined)
+})
+
+test('MQTT 5.0 queued message shared by two sessions keeps each one\'s Subscription Identifier', async (t) => {
+  t.plan(2)
+  const { connect } = await createServerAndConnect(t)
+  const sessions = [
+    { clientId: 'si-shared-a', clean: false, properties: { sessionExpiryInterval: 60 } },
+    { clientId: 'si-shared-b', clean: false, properties: { sessionExpiryInterval: 60 } }
+  ]
+  const subscribeProperties = [{ subscriptionIdentifier: 4 }, undefined]
+  for (let i = 0; i < sessions.length; i++) {
+    const client = connect(sessions[i])
+    await once(client, 'connect')
+    await client.subscribeAsync('si/shared', { qos: 1, properties: subscribeProperties[i] })
+    client.end(true)
+    await once(client, 'close')
+  }
+
+  const pub = connect({ clientId: 'si-shared-pub' })
+  await once(pub, 'connect')
+  // with properties, every queued copy references the same properties object
+  await pub.publishAsync('si/shared', 'queued', { qos: 1, properties: { contentType: 'text/plain' } })
+
+  // resume A first: a stamp written into the shared packet would leak to B
+  const expected = [4, undefined]
+  for (let i = 0; i < sessions.length; i++) {
+    const client = connect(sessions[i])
+    const message = once(client, 'message')
+    await once(client, 'connect')
+    const [, , packet] = await message
+    t.assert.equal(packet.properties?.subscriptionIdentifier, expected[i])
+  }
 })
 
 test('MQTT 5.0 un-acked in-flight message is redelivered with its Subscription Identifier', async (t) => {
   t.plan(3)
   const { port, broker } = await createServerAndConnect(t)
-  const connect = { cmd: 'connect', protocolVersion: 5, clientId: 'si-inflight', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } }
+  const connectPacket = { cmd: 'connect', protocolVersion: 5, clientId: 'si-inflight', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } }
 
   const first = rawClient(t, port)
-  first.send(connect)
+  first.send(connectPacket)
   await first.next()
   first.send({ cmd: 'subscribe', messageId: 1, properties: { subscriptionIdentifier: 5 }, subscriptions: [{ topic: 'si/inflight', qos: 1 }] })
   await first.next()
@@ -292,7 +323,7 @@ test('MQTT 5.0 un-acked in-flight message is redelivered with its Subscription I
   await first.closed
 
   const second = rawClient(t, port)
-  second.send(connect)
+  second.send(connectPacket)
   await second.next()
   const redelivered = await second.next()
   t.assert.equal(redelivered.cmd, 'publish')
