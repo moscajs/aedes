@@ -808,6 +808,26 @@ test('a stale close does not evict a client that took over the newer connection'
   t.assert.equal(Object.keys(broker.clients).length, 1)
 })
 
+test('a takeover keeps the stored will of the new same-id client', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  const will = (topic) => ({ topic, payload: Buffer.from(topic), qos: 0, retain: false })
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup', will: will('will/a') } })
+
+  const willA = new Promise(resolve => broker.on('publish', (packet) => {
+    if (packet.topic === 'will/a') resolve()
+  }))
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup', will: will('will/b') } })
+  await willA
+  await delay(10)
+  t.assert.equal(broker.clients.dup, b.client)
+  const stored = await broker.persistence.getWill({ id: 'dup' })
+  t.assert.equal(stored?.topic, 'will/b', "B's stored will survives A's takeover close")
+})
+
 test('a stale close publishes its own will but keeps the stored will of the newer same-id client', async (t) => {
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())

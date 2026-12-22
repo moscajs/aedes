@@ -332,6 +332,23 @@ test('MQTT 5.0 a stale close does not evict or wipe the session of a newer same-
   t.assert.deepEqual(subs?.map(s => s.topic), ['b/topic'], "B's persisted session survives")
 })
 
+test('MQTT 5.0 a stale close does not arm a session expiry under a newer same-id client', async (t) => {
+  const { broker, connect } = await createServerAndConnect(t)
+
+  const a = connect({ clientId: 'dup', reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 } })
+  await once(a, 'connect')
+  await a.subscribeAsync('a/topic')
+  const release = await dropAndHoldClose(broker, broker.clients.dup)
+
+  const b = connect({ clientId: 'dup', clean: false, reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 } })
+  await once(b, 'connect')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  await aDisconnected
+  t.assert.equal(broker.expiringSessions.has('dup'), false, 'no expiry timer while B is online')
+})
+
 test('MQTT 5.0 a stale close does not arm its delayed will under a newer same-id client', async (t) => {
   const { broker, connect } = await createServerAndConnect(t)
 

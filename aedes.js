@@ -507,16 +507,23 @@ export class Aedes extends EventEmitter {
     this._clearIdTimer(this.delayedWills, clientId)
   }
 
-  // Authorize and publish a client's will, then remove it from persistence
-  // unless keepStored (a newer same-id connection owns the stored will).
-  publishWill (client, will, { keepStored = false } = {}) {
+  // True when another connection holds or is taking over `client`'s id, so
+  // the session and its stored will are no longer this client's.
+  _idHeldByOther (client) {
+    const holder = this.clients[client.id]
+    return (holder !== undefined && holder !== client) || this._takingOver.has(client.id)
+  }
+
+  // Authorize and publish a client's will, then remove it from persistence.
+  publishWill (client, will) {
     const that = this
     this.authorizePublish(client, will, function (err) {
       if (err) { return cleanup() }
       that.publish(will, client, cleanup)
     })
     function cleanup () {
-      if (keepStored) return
+      // checked now, not at close: a newer connection may have stored its own will meanwhile
+      if (that._idHeldByOther(client)) return
       that.persistence.delWill({ id: client.id, brokerId: that.id })
         .then(noop, (err) => that.emit('error', err))
     }

@@ -282,7 +282,7 @@ test('a closing client cleared by another broker is unregistered once', async (t
   const disconnects = []
   broker.on('clientDisconnect', (client) => disconnects.push(client))
   // simulate the same client connecting to another broker of the cluster
-  await new Promise(resolve => broker.publish({ topic: '$SYS/anotherbroker/new/clients', payload: Buffer.from('dup') }, resolve))
+  await brokerPublish(s, { topic: '$SYS/anotherbroker/new/clients', payload: Buffer.from('dup') })
   t.assert.equal(broker.clients.dup, undefined)
 
   release()

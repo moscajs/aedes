@@ -395,11 +395,7 @@ export function rawWrite (s, rawPacket) {
 }
 
 /**
- * Drops broker-side `client` (it must hold a subscription) and holds its close
- * before finish() runs, so a same-id client can register meanwhile.
- * @param {Object} broker - The Aedes broker
- * @param {Object} client - The broker-side client to drop
- * @returns {Function} release - lets the held close finish
+ * Drops `client` (which must hold a subscription) and holds its close before finish(); returns release().
  */
 export async function dropAndHoldClose (broker, client) {
   let release
@@ -412,6 +408,7 @@ export async function dropAndHoldClose (broker, client) {
   broker.unsubscribe = unsubscribe
   return release
 }
+
 /**
  * sleep
  */
