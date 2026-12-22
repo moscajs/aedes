@@ -2487,6 +2487,91 @@ test('MQTT 5.0 restoring a stored $share filter removes it from persistence', as
   t.assert.ok(true, 'refused $share filter left the store')
 })
 
+// Retain As Published on forwarded retained messages, for a persistent raw v5 subscriber
+async function rapSubscriber (t, port, rap, qos = 1) {
+  const sub = rawClient(t, port)
+  sub.send({ cmd: 'connect', protocolVersion: 5, clean: false, clientId: 'rap-sub', keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  t.assert.equal((await sub.next()).cmd, 'connack')
+  sub.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'rap/t', qos, rap }] })
+  t.assert.equal((await sub.next()).cmd, 'suback')
+  return sub
+}
+
+async function resumeRapSubscriber (t, port) {
+  const sub = rawClient(t, port)
+  sub.send({ cmd: 'connect', protocolVersion: 5, clean: false, clientId: 'rap-sub', keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  const connack = await sub.next()
+  t.assert.equal(connack.sessionPresent, true)
+  return sub
+}
+
+function publishRetained (broker, qos = 1) {
+  return new Promise(resolve => broker.publish({ topic: 'rap/t', payload: Buffer.from('x'), qos, retain: true }, resolve))
+}
+
+function nextWithin (client, ms) {
+  return Promise.race([client.next(), delay(ms).then(() => null)])
+}
+
+for (const rap of [false, true]) {
+  test(`MQTT 5.0 a message queued while offline has RETAIN=${rap ? 1 : 0} with Retain As Published ${rap ? 1 : 0}`, async (t) => {
+    const { broker, port } = await createServerAndConnect(t)
+    const sub = await rapSubscriber(t, port, rap)
+    sub.raw.destroy()
+    await sub.closed
+    await publishRetained(broker)
+
+    const resumed = await resumeRapSubscriber(t, port)
+    const packet = await resumed.next()
+    t.assert.equal(packet.cmd, 'publish')
+    t.assert.equal(packet.retain, rap)
+  })
+}
+
+test('MQTT 5.0 an unacked message resent on resume keeps RETAIN=0 with Retain As Published 0', async (t) => {
+  const { broker, port } = await createServerAndConnect(t)
+  const sub = await rapSubscriber(t, port, false)
+  await publishRetained(broker)
+  const first = await sub.next()
+  t.assert.equal(first.retain, false)
+  sub.raw.destroy()
+  await sub.closed
+
+  const resumed = await resumeRapSubscriber(t, port)
+  const packet = await resumed.next()
+  t.assert.equal(packet.messageId, first.messageId)
+  t.assert.equal(packet.retain, false)
+})
+
+test('MQTT 5.0 a PUBACKed retained message with Retain As Published 1 is not resent on resume', async (t) => {
+  const { broker, port } = await createServerAndConnect(t)
+  const sub = await rapSubscriber(t, port, true)
+  await publishRetained(broker)
+  const first = await sub.next()
+  t.assert.equal(first.retain, true)
+  sub.send({ cmd: 'puback', messageId: first.messageId })
+  await delay(50)
+  sub.raw.destroy()
+  await sub.closed
+
+  const resumed = await resumeRapSubscriber(t, port)
+  t.assert.equal(await nextWithin(resumed, 200), null, 'nothing resent')
+})
+
+test('MQTT 5.0 a retained QoS 2 message with Retain As Published 1 gets a PUBREL after PUBREC', async (t) => {
+  const { broker, port } = await createServerAndConnect(t)
+  const errors = []
+  broker.on('clientError', (client, err) => errors.push(err.message))
+  const sub = await rapSubscriber(t, port, true, 2)
+  await publishRetained(broker, 2)
+  const first = await sub.next()
+  t.assert.equal(first.retain, true)
+  sub.send({ cmd: 'pubrec', messageId: first.messageId })
+  const pubrel = await nextWithin(sub, 1000)
+  t.assert.equal(pubrel?.cmd, 'pubrel')
+  t.assert.deepEqual(errors, [])
+})
+
 // [MQTT-3.8.3-3] a no-local subscription doesn't raise the QoS of the client's own publish [MQTT-3.3.5-1]
 test('MQTT 5.0 no-local subscription is left out of the overlap QoS for own publishes', async (t) => {
   t.plan(2)

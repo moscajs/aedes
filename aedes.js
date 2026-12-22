@@ -644,10 +644,35 @@ class DoEnqueues {
       that.complete = null
       that.topic = null
 
-      broker.persistence.outgoingEnqueueCombi(subs, packet)
+      enqueueByRap(broker, subs, packet)
         .then(() => complete(null), complete)
     }
   }
+}
+
+// [MQTT-3.3.1-9] (3.1.1), [MQTT-3.3.1-12/13] (5.0): queued copies honour each subscription's Retain As
+// Published, like the live delivery wrapper in lib/handlers/subscribe.js.
+async function enqueueByRap (broker, subs, packet) {
+  const persistence = broker.persistence
+  if (!packet.retain) {
+    return persistence.outgoingEnqueueCombi(subs, packet)
+  }
+  const rapSubs = []
+  const otherSubs = []
+  for (const sub of subs) {
+    if (sub.rap) rapSubs.push(sub)
+    else otherSubs.push(sub)
+  }
+  const enqueues = []
+  if (rapSubs.length > 0) {
+    enqueues.push(persistence.outgoingEnqueueCombi(rapSubs, packet))
+  }
+  if (otherSubs.length > 0) {
+    const cleared = new Packet(packet, broker)
+    cleared.retain = false
+    enqueues.push(persistence.outgoingEnqueueCombi(otherSubs, cleared))
+  }
+  await Promise.all(enqueues)
 }
 
 // + is 43
