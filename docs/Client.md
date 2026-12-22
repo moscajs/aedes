@@ -140,6 +140,13 @@ Publish the given `packet` to this client. QoS 1 and 2 are fully supported, whil
 
 `callback`  will be invoked when the message has been sent, but not acked.
 
+Nothing is sent to a client before its CONNACK. A message published to it earlier, for example from `preConnect`, `authenticate` or the broker's [`client`](./Aedes.md#event-client) event, waits:
+
+- It is held and sent right after the CONNACK, and `callback` runs then. If the CONNECT is rejected, it is not sent: the broker emits `connectionError` (from `preConnect`, before the client has an id) or `clientError` with a `connection closed` error, and `callback` still runs, without an error.
+- Exception: a QoS 1 or 2 message, from `authenticate` on, to a client with `clean: false` that did not set the MQTT 5.0 Clean Start flag. It is stored, `callback` runs at once, and it is sent with the client's offline messages. If the CONNECT is rejected, it stays for that client id's next session and no error is emitted.
+
+Do not wait for `callback` before calling the hook's own callback: the CONNACK waits for the hook, so the wait never ends.
+
 ## client.subscribe (subscriptions, [callback])
 
 - `subscriptions` `<object>`

@@ -83,7 +83,7 @@ export interface AedesOptions {
   drainTimeout?: number; // default: 60000 (60 seconds)
   keepaliveLimit?: number;
   queueLimit?: number;
-  maxInflightInbound?: number; // broker-side cap on inbound in-flight QoS 2 per client; 0 = unlimited (default: 1000)
+  maxInflightInbound?: number; // broker-side cap on inbound in-flight QoS 2 per session, kept across reconnects; 0 = unlimited (default: 1000)
   maxSubscriptions?: number; // broker-side cap on distinct topic filters per client, SUBACK 0x80 (v5: 0x97) past it; 0 = unlimited (default: 0)
   maxClientsIdLength?: number;
   maxTopicLevels?: number; // default: 100, clamped to [1, 100]

@@ -5,7 +5,7 @@ import Packet from 'aedes-packet'
 import memory from 'aedes-persistence'
 import mqemitter from 'mqemitter'
 import Client from './lib/client.js'
-import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, cleanIncoming } from './lib/utils.js'
+import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, validateTopicName, cleanIncoming, willToPublish } from './lib/utils.js'
 import { SESSION_NEVER_EXPIRES, RECEIVE_MAXIMUM_DEFAULT, ReasonCodes } from './lib/constants.js'
 import pkg from './package.json' with { type: 'json' }
 
@@ -134,6 +134,8 @@ export class Aedes extends EventEmitter {
     // inherited name ('constructor', '__proto__', ...) must read back as absent
     this.clients = Object.create(null)
     this.brokers = Object.create(null)
+    // clientId -> inbound QoS 2 window of a persistent session; see lib/inbound-window.js
+    this._inboundWindows = new Map()
     // MQTT 5.0: pending session-expiry timers, keyed by clientId. A timer is
     // armed when a client with a finite, non-zero Session Expiry Interval
     // disconnects, and cleared if it reconnects before the timer fires.
@@ -197,12 +199,32 @@ export class Aedes extends EventEmitter {
         // randomize this, so that multiple brokers
         // do not publish the same wills at the same time
         const client = that.clients[will.clientId] || null
-        await pAuthorizePublish(client, will)
-        await pPublish(will)
-        await that.persistence.delWill({
-          id: will.clientId,
-          brokerId: will.brokerId
-        })
+
+        // failures are handled here: a rejection would hide those of the other wills in the
+        // batch, and is unhandled if it comes while streamWill is still being read
+        let error = null
+        const authorized = await pAuthorizePublish(client, will).then(() => true, () => false)
+        // a denied will, or one with an invalid topic, is retired unpublished and unreported,
+        // as on live disconnect. Checked last, because authorizePublish may rewrite the topic
+        if (authorized && !validateTopicName(will.topic, 'will', that.maxTopicLevels)) {
+          try {
+            await pPublish(willToPublish(will))
+          } catch (err) {
+            // failed because this broker is closing: another one can still send it
+            if (that.closed) return
+            error = err
+          }
+        }
+        // retire even if publish fails, so the will is not re-failed every cycle
+        try {
+          await that.persistence.delWill({
+            id: will.clientId,
+            brokerId: will.brokerId
+          })
+        } catch (err) {
+          error ??= err
+        }
+        if (error) that.emit('error', Object.assign(error, { clientId: will.clientId, brokerId: will.brokerId, topic: will.topic }))
       }
 
       // delete old brokers
@@ -389,7 +411,8 @@ export class Aedes extends EventEmitter {
     this.clearSessionExpiry(client.id)
 
     const interval = client.sessionExpiryInterval
-    if (interval === 0) {
+    // not `=== 0`: a non-numeric interval would make armLongTimer throw and exit the process
+    if (!(interval > 0)) {
       // The session ends with the network connection — a clean teardown, not an
       // expiry, so no `sessionExpired` event (clientDisconnect already covers it).
       this._wipeSession(client)
@@ -519,7 +542,7 @@ export class Aedes extends EventEmitter {
     const that = this
     this.authorizePublish(client, will, function (err) {
       if (err) { return cleanup() }
-      that.publish(will, client, cleanup)
+      that.publish(willToPublish(will), client, cleanup)
     })
     function cleanup () {
       // checked now, not at close: a newer connection may have stored its own will meanwhile
