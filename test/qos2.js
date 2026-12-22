@@ -8,6 +8,7 @@ import {
   nextPacket,
   nextPacketWithTimeOut,
   publish,
+  rawWrite,
   setup,
   subscribe,
 } from './helper.js'
@@ -720,6 +721,35 @@ test('publish QoS 2 returns error when broker.publish fails', async (t) => {
   t.assert.equal(err.message, 'boom')
 })
 
+test('publish QoS 2: a failed broker.publish rolls back, so the retransmit is delivered', async (t) => {
+  t.plan(3)
+
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  let delivered = 0
+  broker.on('publish', (packet, client) => {
+    if (client && packet.topic === 'hello') delivered++
+  })
+
+  const s = setup(broker)
+  await connect(s, { connect: { clientId: 'pub', clean: false } })
+  const persistence = broker.persistence
+  const original = persistence.storeRetained.bind(persistence)
+  persistence.storeRetained = () => {
+    persistence.storeRetained = original
+    return Promise.reject(new Error('injected'))
+  }
+  s.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, retain: true, messageId: 1 })
+  const [, err] = await once(broker, 'clientError')
+  t.assert.equal(err.message, 'injected')
+
+  const s2 = setup(broker)
+  await connect(s2, { connect: { clientId: 'pub', clean: false } })
+  s2.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, retain: true, dup: true, messageId: 1 })
+  t.assert.equal((await nextPacket(s2)).cmd, 'pubrec')
+  t.assert.equal(delivered, 1, 'the retransmit is delivered, not swallowed as a duplicate')
+})
+
 // GHSA-p8r9 regression guard: a persistence that predates cleanIncoming must
 // not break the clean-session CONNECT, however it fails to provide the method
 test('clean-session connect survives a persistence without cleanIncoming', async (t) => {
@@ -873,27 +903,45 @@ test('QoS 2 inbound: completing PUBREL frees the slot', async (t) => {
   t.assert.equal(client._inboundInflight.size, 0, 'a well-behaved client is never throttled')
 })
 
-// The rejection used to ride out of .finally() uncaught and kill the process.
-test('QoS 2 inbound: a failed incomingDelPacket keeps the slot and still owes PUBCOMP', async (t) => {
-  t.plan(3)
+// [MQTT-4.4.0-1] a PUBCOMP here would let the client reuse the messageId while
+// the stale record makes the broker swallow its next message as a duplicate.
+test('QoS 2 inbound: a failed incomingDelPacket drops the connection without PUBCOMP', async (t) => {
+  t.plan(6)
 
-  const s = await createAndConnect(t, { broker: { maxInflightInbound: 2 } })
-  const client = s.broker.clients['my-client']
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  const payloads = []
+  broker.on('publish', (packet, client) => {
+    if (client && packet.topic === 'hello') payloads.push(packet.payload.toString())
+  })
 
-  s.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, messageId: 1 })
-  await nextPacket(s)
-  t.assert.equal(client._inboundInflight.size, 1)
+  const s = setup(broker)
+  await connect(s, { connect: { clientId: 'pub', clean: false } })
+  s.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'first', qos: 2, messageId: 1 })
+  t.assert.equal((await nextPacket(s)).cmd, 'pubrec')
 
-  // a concurrent duplicate PUBREL loses the race and rejects here; the packet is
-  // still stored, so the slot must not be freed
-  const persistence = s.broker.persistence
+  const persistence = broker.persistence
   const original = persistence.incomingDelPacket.bind(persistence)
-  persistence.incomingDelPacket = () => Promise.reject(new Error('no such packet'))
-  t.after(() => { persistence.incomingDelPacket = original })
+  persistence.incomingDelPacket = () => {
+    persistence.incomingDelPacket = original
+    return Promise.reject(new Error('injected del'))
+  }
 
   s.inStream.write({ cmd: 'pubrel', messageId: 1 })
-  t.assert.equal((await nextPacket(s)).cmd, 'pubcomp', 'PUBCOMP is still owed')
-  t.assert.equal(client._inboundInflight.size, 1, 'slot stays while the packet is still stored')
+  const [, err] = await once(broker, 'clientError')
+  t.assert.equal(err.message, 'injected del')
+  t.assert.equal(await nextPacketWithTimeOut(s, 100), undefined, 'no PUBCOMP before the drop')
+
+  // the client resends PUBREL on reconnect; this time the handshake completes
+  const s2 = setup(broker)
+  await connect(s2, { connect: { clientId: 'pub', clean: false } })
+  s2.inStream.write({ cmd: 'pubrel', messageId: 1 })
+  t.assert.equal((await nextPacket(s2)).cmd, 'pubcomp')
+
+  // the messageId is free again, so its reuse is delivered
+  s2.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'second', qos: 2, messageId: 1 })
+  t.assert.equal((await nextPacket(s2)).cmd, 'pubrec')
+  t.assert.deepEqual(payloads, ['first', 'second'])
 })
 
 test('QoS 2 inbound: a duplicate PUBREL does not crash and does not free a slot twice', async (t) => {
@@ -911,6 +959,29 @@ test('QoS 2 inbound: a duplicate PUBREL does not crash and does not free a slot 
   s.inStream.write({ cmd: 'pubrel', messageId: 1 })
   t.assert.equal((await nextPacket(s)).cmd, 'pubcomp', 'PUBCOMP is still owed')
 
+  t.assert.equal(client._inboundInflight.size, 0)
+})
+
+// both PUBRELs pass pubrelGet before either deletes, so one delete rejects
+test('QoS 2 inbound: duplicate PUBRELs racing in one chunk both get PUBCOMP', async (t) => {
+  t.plan(4)
+
+  const s = await createAndConnect(t, { broker: { maxInflightInbound: 2 } })
+  const client = s.broker.clients['my-client']
+
+  s.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, messageId: 1 })
+  await nextPacket(s)
+
+  const persistence = s.broker.persistence
+  const original = persistence.incomingDelPacket.bind(persistence)
+  let rejected = 0
+  persistence.incomingDelPacket = (c, p) => original(c, p).catch((err) => { rejected++; throw err })
+  t.after(() => { persistence.incomingDelPacket = original })
+
+  rawWrite(s, '62 02 00 01 62 02 00 01')
+  t.assert.equal((await nextPacket(s)).cmd, 'pubcomp')
+  t.assert.equal((await nextPacket(s)).cmd, 'pubcomp')
+  t.assert.equal(rejected, 1, 'the losing delete rejected')
   t.assert.equal(client._inboundInflight.size, 0)
 })
 
