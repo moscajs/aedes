@@ -614,6 +614,34 @@ test('MQTT 5.0 a Clean Start reconnect publishes the pending delayed will', asyn
   t.assert.deepEqual(payloads, ['old-bye'], 'pending will published once at reconnect')
 })
 
+test('MQTT 5.0 a Clean Start takeover of a client that is already closing publishes its delayed will', async (t) => {
+  t.plan(2)
+  const { broker, connect } = await createServerAndConnect(t)
+  const watcher = connect({ clientId: 'wcc-watch' })
+  await once(watcher, 'connect')
+  await watcher.subscribeAsync('wcc/will')
+  const payloads = received(watcher)
+
+  const old = connect({
+    clientId: 'wcc-client',
+    reconnectPeriod: 0,
+    properties: { sessionExpiryInterval: 60 },
+    will: delayedWill('wcc/will', 'old-bye')
+  })
+  await once(old, 'connect')
+  await old.subscribeAsync('wcc/sub')
+
+  // the old client's close is held in its async unsubscribe while the takeover arrives
+  const release = await dropAndHoldClose(broker, broker.clients['wcc-client'])
+  const willArrived = once(watcher, 'message').then(() => true)
+  const fresh = connect({ clientId: 'wcc-client', reconnectPeriod: 0, clean: true })
+  await once(fresh, 'connect')
+  release()
+  t.assert.ok(await withTimeout(willArrived, 2000, false), 'old will published')
+  await delay(QUIET_MS)
+  t.assert.deepEqual(payloads, ['old-bye'], 'old will published once')
+})
+
 // Shared subscriptions are deferred to a cluster-aware follow-up; the broker
 // must advertise them as unavailable so v5 clients don't expect $share support.
 test('MQTT 5.0 CONNACK advertises shared subscriptions as unavailable', async (t) => {

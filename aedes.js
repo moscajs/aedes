@@ -147,8 +147,7 @@ export class Aedes extends EventEmitter {
     // MQTT 5.0: clientIds whose session is mid-takeover (a new connection is
     // replacing an existing one). While an id is in flight, the *old* client's
     // close must not expire or wipe the session the new connection is resuming.
-    // Maps each such id to the new connection's Clean Start flag.
-    this._takingOver = new Map()
+    this._takingOver = new Set()
     this.closed = true
   }
 
@@ -348,7 +347,9 @@ export class Aedes extends EventEmitter {
       // over; tell the old v5 connection with reason code 0x8E (Session taken
       // over) before closing it. Mark the id as in-flight so the old client's
       // close doesn't expire/wipe the session this connection is resuming.
-      this._takingOver.set(client.id, client._cleanStart)
+      this._takingOver.add(client.id)
+      // Clean Start ends the old session, so its close sends the delayed will now (§3.1.3.2.2)
+      if (client._cleanStart) this.clients[client.id]._sessionEndedByCleanStart = true
       this.clients[client.id].disconnect({ reasonCode: ReasonCodes.SESSION_TAKEN_OVER }, function closeClient () {
         that._finishRegisterClient(client)
       })
