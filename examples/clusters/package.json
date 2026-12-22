@@ -13,7 +13,7 @@
   "author": "robertsLando",
   "license": "MIT",
   "dependencies": {
-    "aedes": "^0.51.3",
+    "aedes": "^1.3.0",
     "aedes-persistence-mongodb": "^9.3.1",
     "aedes-persistence-redis": "^11.2.1",
     "mqemitter-mongodb": "^9.0.1",
