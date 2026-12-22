@@ -314,10 +314,13 @@ for (const topic of ['hello/world', 'hello/#', 'hello/+', '#']) {
   })
 }
 
-// [MQTT-3.3.5-1] a lower-QoS exact subscription does not downgrade an overlapping wildcard one
+// [MQTT-3.3.5-1] a lower-QoS subscription does not downgrade an overlapping higher-QoS one
 for (const sub of [
   [{ topic: 'hello/#', qos: 1 }, { topic: 'hello/world', qos: 0 }],
-  [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/#', qos: 1 }]
+  [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/#', qos: 1 }],
+  [{ topic: 'hello/+', qos: 1 }, { topic: 'hello/world', qos: 0 }],
+  [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/+', qos: 1 }],
+  [{ topic: 'hello/#', qos: 0 }, { topic: '+/world', qos: 1 }]
 ]) {
   test(`overlapped ${sub.map(s => s.topic + ' QoS ' + s.qos).join(' + ')} deliver at QoS 1`, async (t) => {
     const { publisher, subscriber } = await createPubSub(t)
