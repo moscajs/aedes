@@ -292,9 +292,8 @@ export class Aedes extends EventEmitter {
       p.messageExpiry = Date.now() + (p.properties.messageExpiryInterval * 1000)
     }
     const publishFuncs = p.qos > 0 ? publishFuncsQoS : publishFuncsSimple
-    if (p.qos > 0 && done) {
-      // tell QoS 2 whether mq.emit ran, so it rolls back only failures before
-      // delivery; offline enqueue counts as before
+    if (p.qos === 2 && done) {
+      // 2nd arg: true once mq.emit ran, i.e. subscribers may have the message
       const callerDone = done
       done = function (err) {
         callerDone.call(this, err, this.deliveryStarted)
