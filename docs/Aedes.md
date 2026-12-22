@@ -150,11 +150,13 @@ Emitted when the `client` registers itself to server. The `client` is not ready 
 
 Server publishes a SYS topic `$SYS/<aedes.id>/new/clients` to inform it registers the client into its registration pool. `client.id` is the payload.
 
+Nothing is sent to the client before its CONNACK. A [`client.publish`](./Client.md#clientpublish-packet-callback) made here is held until the CONNACK has been sent; a [`client.subscribe`](./Client.md#clientsubscribe-subscriptions-callback) takes effect at once, and only the packets it sends (SUBACK, retained messages) wait.
+
 ## Event: clientReady
 
 - `client` [`<Client>`](./Client.md)
 
-Emitted when the `client` has received all its offline messages and be initialized. The `client` [`connected`](./Client.md##clientconnected) state equals to `true` and is ready for processing incoming messages.
+Emitted when the `client` has received all its offline messages and be initialized. Packets the client sent right behind its CONNECT run before this event, with `client.connected` still `false`, and the event is not emitted if the client is gone by then. Set up per-client state in [`authenticate`](#handler-authenticate-client-username-password-callback) or the [`client`](#event-client) event, and pair `client`, not `clientReady`, with `clientDisconnect` to count clients. The `client` [`connected`](./Client.md##clientconnected) state equals to `true` and is ready for processing incoming messages.
 
 ## Event: clientDisconnect
 
@@ -341,7 +343,9 @@ Invoked when server receives a valid [`CONNECT`][CONNECT] packet. The packet can
 
 `client` object is in default state. If invoked `callback` with no errors and `successful` be `true`, server will continue to establish a session.
 
-Any `error` will be raised in `connectionError` event.
+Any `error` will be raised in `connectionError` event. With `callback(null, false)` the connection is closed without a CONNACK and without any event, so pass an `error` if you need to see the rejection.
+
+Nothing is sent to the client until its CONNACK, which waits for this handler: do not wait for a [`client.publish`](./Client.md#clientpublish-packet-callback) or [`client.subscribe`](./Client.md#clientsubscribe-subscriptions-callback) callback before invoking `callback`.
 
 > __MQTT 5.0 server redirect:__ to redirect a v5 client to another server, reject the connection with an `error` carrying a `serverReference` (and optionally a `reasonCode`). The rejection CONNACK then carries reason code `0x9C` (Use another server; or `0x9D` Server moved when `error.reasonCode` is set to it) and the `serverReference` property. The same works from [`authenticate`](#handler-authenticate-client-username-password-callback), and mid-session via [`client.disconnect`](./Client.md#clientdisconnect-opts-callback) (DISCONNECT Server Reference is spec §3.14.2.2.5). Per §4.11 the `serverReference` may be a __space-separated list__ of `host[:port]` references (IPv6 literals bracketed, e.g. `[fe80::1]:1883`) — aedes passes the string through verbatim, so load-balancing across several targets already works. Because a Server Reference is only meaningful with a redirect reason code, the broker clamps the CONNACK code to `0x9C` (or `0x9D` when you set `error.reasonCode` to it) — any other `error.reasonCode` is ignored on the redirect path.
 >
@@ -387,6 +391,8 @@ Server parses the [`CONNECT`][CONNECT] packet, initializes `client` object which
 If invoked `callback` with no errors and `successful` be `true`, server authenticates `client` and continues to setup the client session.
 
 If authenticated, server acknowledges a [`CONNACK`][CONNACK] with `returnCode=0`, otherwise `returnCode=5`. Users could define the value between `2` and `5` by defining a `returnCode` property in `error` object.
+
+Nothing is sent to the client until its CONNACK, which waits for this handler: do not wait for a [`client.publish`](./Client.md#clientpublish-packet-callback) or [`client.subscribe`](./Client.md#clientsubscribe-subscriptions-callback) callback before invoking `callback`.
 
 ```js
 aedes.authenticate = function (client, username, password, callback) {

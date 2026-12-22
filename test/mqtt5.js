@@ -855,6 +855,134 @@ test('MQTT 5.0 a Response Information function returning undefined (or throwing)
   t.assert.equal(err.message, 'tenant lookup failed', 'clientError carries the resolver error')
 })
 
+// [MQTT-3.2.0-1]; a v5 CONNACK has a reasonCode and no returnCode
+for (const redirect of [false, true]) {
+  test(`MQTT 5.0 publish made during the handshake is ${redirect ? 'dropped on a rejection' : 'sent after the'} CONNACK`, async (t) => {
+    t.plan(3)
+    const published = Promise.withResolvers()
+    const written = []
+    const { port } = await createServerAndConnect(t, {
+      brokerOptions: {
+        preConnect: (client, packet, cb) => {
+          // a rejected socket is destroyed before a leaked packet is flushed, so watch the writes
+          const write = client.conn.write
+          client.conn.write = function (chunk, ...args) {
+            written.push(Buffer.from(chunk))
+            return write.call(this, chunk, ...args)
+          }
+          client.publish({ topic: 'hello', payload: Buffer.from('early'), qos: 0 }, published.resolve)
+          const error = redirect ? Object.assign(new Error('go elsewhere'), { serverReference: 'other-host:1883' }) : null
+          // let the publish reach write() while the CONNACK is still pending
+          setTimeout(cb, 20, error, !redirect)
+        }
+      }
+    })
+    const raw = rawClient(t, port)
+    raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'early-v5', clean: true, keepalive: 0 })
+
+    const connack = await raw.next()
+    t.assert.equal(connack.cmd, 'connack', 'the first packet sent is the CONNACK')
+    t.assert.equal(connack.reasonCode, redirect ? 0x9C : 0)
+    if (redirect) {
+      await Promise.all([raw.closed, published.promise])
+      t.assert.equal(Buffer.concat(written).includes('early'), false, 'the publish is never written')
+    } else {
+      t.assert.equal((await raw.next()).payload?.toString(), 'early')
+    }
+  })
+}
+
+for (const qos of [1, 2]) {
+  test(`MQTT 5.0 QoS ${qos} publish made during a Clean Start handshake is delivered after the CONNACK`, async (t) => {
+    t.plan(qos + 2)
+    const { port } = await createServerAndConnect(t, {
+      brokerOptions: {
+        authenticate: (client, username, password, cb) => {
+          client.publish({ topic: 'hello', payload: Buffer.from('early'), qos }, () => {})
+          setTimeout(cb, 20, null, true)
+        }
+      }
+    })
+    const raw = rawClient(t, port)
+    raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+    t.assert.equal((await raw.next()).cmd, 'connack')
+    const packet = await Promise.race([raw.next(), delay(1000, {})])
+    t.assert.equal(packet.payload?.toString(), 'early')
+    t.assert.equal(packet.qos, qos)
+    if (qos === 2) {
+      raw.send({ cmd: 'pubrec', messageId: packet.messageId })
+      const pubrel = await Promise.race([raw.next(), delay(1000, {})])
+      t.assert.equal(pubrel.cmd, 'pubrel')
+    }
+  })
+}
+
+for (const qos of [1, 2]) {
+  test(`MQTT 5.0 a QoS ${qos} message acknowledged before Clean Start discards its stored copy keeps the client connected`, async (t) => {
+    t.plan(1)
+    const { broker, port } = await createServerAndConnect(t, {
+      brokerOptions: {
+        authenticate: (client, username, password, done) => {
+          client.publish({ topic: 'hello', payload: 'x', qos }, () => {})
+          setTimeout(done, 20, null, true)
+        }
+      }
+    })
+    const errors = []
+    broker.on('clientError', (client, err) => errors.push(err.message))
+    const { persistence } = broker
+    const update = persistence.outgoingUpdate.bind(persistence)
+    persistence.outgoingUpdate = async (client, packet) => {
+      // lets the acknowledgement overtake the discard
+      if (client.connackSent && packet.cmd === 'publish') await delay(50)
+      return update(client, packet)
+    }
+    const ready = once(broker, 'clientReady')
+    const raw = rawClient(t, port)
+    raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+    await raw.next() // CONNACK
+    const { messageId } = await raw.next()
+    const acked = once(broker, 'ack')
+    if (qos === 2) {
+      raw.send({ cmd: 'pubrec', messageId })
+      await raw.next() // PUBREL
+    }
+    raw.send({ cmd: qos === 2 ? 'pubcomp' : 'puback', messageId })
+    await acked
+    await Promise.race([ready, raw.closed])
+    t.assert.deepEqual(errors, [])
+  })
+}
+
+test('MQTT 5.0 disconnect() before the CONNACK closes without a DISCONNECT [MQTT-3.14.0-1]', async (t) => {
+  t.plan(2)
+  const { port } = await createServerAndConnect(t, {
+    brokerOptions: { authenticate: (client) => client.disconnect({ reasonCode: 0x89 }) }
+  })
+  const raw = rawClient(t, port)
+  let received = 0
+  raw.raw.on('data', chunk => { received += chunk.length })
+  raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0 })
+  t.assert.ok(await Promise.race([raw.closed, delay(500, false)]), 'the connection is closed')
+  t.assert.equal(received, 0)
+})
+
+test('MQTT 5.0 a protocol error in a packet held during the handshake gets a DISCONNECT', async (t) => {
+  t.plan(2)
+  const { port } = await createServerAndConnect(t, {
+    brokerOptions: { authenticate: (client, username, password, cb) => setTimeout(cb, 20, null, true) }
+  })
+  const raw = rawClient(t, port)
+  raw.raw.write(Buffer.concat([
+    raw.encode({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0 }),
+    // no alias is allowed by default
+    raw.encode({ cmd: 'publish', topic: 't', payload: 'x', qos: 0, properties: { topicAlias: 1 } })
+  ]))
+  t.assert.equal((await raw.next()).reasonCode, 0)
+  await raw.closed
+  t.assert.equal(raw.seen[1]?.reasonCode, 0x94)
+})
+
 test('MQTT 5.0 preConnect can redirect a client with CONNACK 0x9C + Server Reference', async (t) => {
   t.plan(4)
   const { connect } = await createServerAndConnect(t, {

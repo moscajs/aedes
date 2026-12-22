@@ -18,6 +18,34 @@
 - mqtt-packet 10 adds `@platformatic/dynamic-buffer`, licensed Apache-2.0, as
   a production dependency.
 
+## Upgrading to 2.2.0
+
+### Nothing runs or is sent before the CONNACK (GHSA-7fg2-vgwf-q8pw)
+
+- Packets a client sends while its CONNECT is still being handled
+  (`preConnect`, `authenticate`, persistence) are held. They run in the order
+  they were sent once the CONNACK has gone out, and never run if the CONNECT
+  is rejected. They count toward `queueLimit`, which bounds packets, not
+  bytes: with a slow `preConnect`, also set `maximumPacketSize`.
+- Packets the broker sends to a client before its CONNACK, such as a
+  `client.publish` from `preConnect`, `authenticate` or the `client` event,
+  or the SUBACK and retained messages of a `client.subscribe` made there,
+  are held and sent right after the CONNACK. If the CONNECT is rejected they
+  are not sent (a stored QoS 1 or 2 message stays for the next session); see [client.publish](./Client.md#clientpublish-packet-callback)
+  for how the failure is reported.
+- A `preConnect` or `authenticate` handler that waits for such a write's
+  callback before calling its own callback now never finishes, because the
+  CONNACK waits for the handler. Call the handler's callback without waiting.
+  Such a client stays connected with no CONNACK and no error: `connectTimeout`
+  ends when the CONNECT arrives.
+- A `preConnect` that calls `callback(null, false)` now closes the connection,
+  with no CONNACK and no event. It used to leave the socket open.
+- Packets a client sent right behind its CONNECT now run before `clientReady`,
+  with `client.connected` still `false`, and `clientReady` is not emitted if the
+  client is gone by then. An `authorizePublish` that reads state set up in
+  `clientReady` may not find it: set it up in `authenticate` or on the `client`
+  event, and count clients with `client` and `clientDisconnect`.
+
 ## Upgrading to 1.3.0
 
 Version 1.3.0 fixes three security advisories. No API is removed; the notes
