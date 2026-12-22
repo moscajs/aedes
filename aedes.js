@@ -382,7 +382,8 @@ export class Aedes extends EventEmitter {
     this.clearSessionExpiry(client.id)
 
     const interval = client.sessionExpiryInterval
-    if (interval === 0) {
+    // not `=== 0`: a non-numeric interval would make armLongTimer throw and exit the process
+    if (!(interval > 0)) {
       // The session ends with the network connection — a clean teardown, not an
       // expiry, so no `sessionExpired` event (clientDisconnect already covers it).
       this._wipeSession(client)

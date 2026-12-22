@@ -46,6 +46,19 @@
   `clientReady` may not find it: set it up in `authenticate` or on the `client`
   event, and count clients with `client` and `clientDisconnect`.
 
+### MQTT 5.0 properties (GHSA-mq65-c8w6-xmq8)
+
+- A packet that repeats a property, other than User Property, is now rejected
+  with reason code `0x82`.
+- A `PUBLISH` or a will with a property that is not allowed there, such as
+  `sessionExpiryInterval`, is now rejected with `0x81`. It used to be forwarded
+  to subscribers. A client `PUBLISH` with a `subscriptionIdentifier` gets `0x82`:
+  a client that republishes a message it received must remove that property.
+- A rejected `CONNECT` gets a `CONNACK` and a `connectionError`; any other packet
+  a `DISCONNECT` and a `clientError`.
+- Retained and queued messages stored by an older version keep such properties.
+  Clear or replace those messages if a subscriber has trouble with them.
+
 ## Upgrading to 1.3.0
 
 Version 1.3.0 fixes three security advisories. No API is removed; the notes

@@ -1563,6 +1563,185 @@ test('MQTT 5.0 CONNECT with receiveMaximum 0 is rejected (Protocol Error)', asyn
   t.assert.match(err.message, /Receive Maximum/, 'rejected with a Receive Maximum protocol error')
 })
 
+// [GHSA-mq65-c8w6-xmq8] mqtt-packet parses a repeated property as an array but does
+// not generate one, so these packets are built by hand
+const twice = (...prop) => [prop.length * 2, ...prop, ...prop]
+const connectPacket = (flags, props, ...payload) => {
+  const body = [0, 4, 0x4d, 0x51, 0x54, 0x54, 5, flags, 0, 60, ...props, 0, 1, 0x61, ...payload]
+  return Buffer.from([0x10, body.length, ...body])
+}
+
+for (const [name, packet] of [
+  ['sessionExpiryInterval', connectPacket(0x02, twice(0x11, 0, 0, 0, 5))],
+  ['receiveMaximum', connectPacket(0x02, twice(0x21, 0, 5))],
+  // the will: its properties, topic 'w', payload 'x'
+  ['willDelayInterval', connectPacket(0x06, [0], ...twice(0x18, 0, 0, 0, 5), 0, 1, 0x77, 0, 1, 0x78)]
+]) {
+  test(`MQTT 5.0 CONNECT with a repeated ${name} is rejected with 0x82`, async (t) => {
+    t.plan(3)
+    const { broker, port } = await createServerAndConnect(t, {
+      brokerOptions: { preConnect: () => t.assert.fail('must not reach the hook') }
+    })
+    const connectionError = once(broker, 'connectionError')
+    const raw = rawClient(t, port)
+    raw.raw.write(packet)
+    t.assert.equal((await raw.next()).reasonCode, 0x82)
+    t.assert.match((await connectionError)[1].message, new RegExp(`^repeated ${name} property in CONNECT`))
+    await raw.closed
+    t.assert.equal(broker.connectedClients, 0)
+  })
+}
+
+const publishPacket = props => Buffer.from([0x30, 4 + props.length, 0, 1, 0x74, ...props, 0x78])
+for (const [name, cmd, packet] of [
+  ['topicAlias', 'PUBLISH', publishPacket(twice(0x23, 0, 1))],
+  ['responseTopic', 'PUBLISH', publishPacket(twice(0x08, 0, 3, 0x61, 0x2f, 0x23))],
+  ['messageExpiryInterval', 'PUBLISH', publishPacket(twice(0x02, 0, 0, 0, 5))],
+  ['subscriptionIdentifier', 'SUBSCRIBE', Buffer.from([0x82, 11, 0, 1, ...twice(0x0b, 5), 0, 1, 0x74, 0])],
+  ['sessionExpiryInterval', 'DISCONNECT', Buffer.from([0xe0, 12, 0, ...twice(0x11, 0, 0, 0, 5)])]
+]) {
+  test(`MQTT 5.0 ${cmd} with a repeated ${name} is rejected with DISCONNECT 0x82`, async (t) => {
+    t.plan(5)
+    const { broker, port } = await createServerAndConnect(t, {
+      brokerOptions: { authorizePublish: (client, packet, cb) => { if (client) t.assert.fail('must not be handled'); cb(null) } }
+    })
+    const clientError = once(broker, 'clientError')
+    const ready = once(broker, 'clientReady')
+    const raw = rawClient(t, port)
+    raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+    await raw.next() // CONNACK
+    const [client] = await ready
+    raw.raw.write(packet)
+
+    const disconnect = await raw.next()
+    t.assert.equal(disconnect.cmd, 'disconnect')
+    t.assert.equal(disconnect.reasonCode, 0x82)
+    t.assert.equal((await clientError)[1].message, `repeated ${name} property in ${cmd}`)
+    await raw.closed
+    t.assert.equal(client._topicAliases?.size ?? 0, 0, 'no alias is stored')
+    t.assert.equal(client.sessionExpiryInterval, 60, 'the CONNECT value is kept')
+  })
+}
+
+for (const [name, value, reasonCode] of [
+  ['sessionExpiryInterval', 9, 0x81],
+  ['willDelayInterval', 0, 0x81],
+  ['reasonString', 'x', 0x81],
+  // valid in a PUBLISH, but only from the server [MQTT-3.3.4-6]
+  ['subscriptionIdentifier', 7, 0x82]
+]) {
+  test(`MQTT 5.0 PUBLISH with ${name} is rejected with DISCONNECT 0x${reasonCode.toString(16)}`, async (t) => {
+    t.plan(3)
+    const { broker, port } = await createServerAndConnect(t)
+    broker.on('publish', (packet, client) => { if (client) t.assert.fail('must not be forwarded') })
+    const clientError = once(broker, 'clientError')
+    const raw = rawClient(t, port)
+    raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0 })
+    await raw.next() // CONNACK
+    raw.send({ cmd: 'publish', topic: 't', payload: 'x', qos: 0, properties: { [name]: value } })
+    const disconnect = await raw.next()
+    t.assert.equal(disconnect.cmd, 'disconnect')
+    t.assert.equal(disconnect.reasonCode, reasonCode)
+    t.assert.equal((await clientError)[1].message, `${name} property is not allowed in PUBLISH`)
+    await raw.closed
+  })
+}
+
+for (const [name, value] of [['sessionExpiryInterval', 9], ['topicAlias', 1], ['subscriptionIdentifier', 7]]) {
+  test(`MQTT 5.0 CONNECT with ${name} in its will is rejected with 0x81`, async (t) => {
+    t.plan(3)
+    const { broker, port } = await createServerAndConnect(t, {
+      brokerOptions: { preConnect: () => t.assert.fail('must not reach the hook') }
+    })
+    const connectionError = once(broker, 'connectionError')
+    const raw = rawClient(t, port)
+    raw.send({
+      cmd: 'connect',
+      protocolVersion: 5,
+      clientId: 'a',
+      clean: true,
+      keepalive: 0,
+      will: { topic: 'w', payload: Buffer.from('x'), qos: 0, retain: false, properties: { [name]: value } }
+    })
+    t.assert.equal((await raw.next()).reasonCode, 0x81)
+    t.assert.equal((await connectionError)[1].message, `${name} property is not allowed in CONNECT will`)
+    await raw.closed
+    t.assert.equal(broker.connectedClients, 0)
+  })
+}
+
+test('MQTT 5.0 every property allowed in a PUBLISH and a will is accepted', async (t) => {
+  t.plan(2)
+  const { broker, port } = await createServerAndConnect(t, { brokerOptions: { topicAliasMaximum: 1 } })
+  const shared = {
+    payloadFormatIndicator: true,
+    messageExpiryInterval: 60,
+    contentType: 'text/plain',
+    responseTopic: 'r',
+    correlationData: Buffer.from('c'),
+    userProperties: { k: 'v' }
+  }
+  const raw = rawClient(t, port)
+  raw.send({
+    cmd: 'connect',
+    protocolVersion: 5,
+    clientId: 'a',
+    clean: true,
+    keepalive: 0,
+    will: { topic: 'w', payload: Buffer.from('x'), qos: 0, retain: false, properties: { ...shared, willDelayInterval: 5 } }
+  })
+  t.assert.equal((await raw.next()).reasonCode, 0)
+  const published = new Promise(resolve => broker.on('publish', (packet, client) => { if (client) resolve(packet) }))
+  raw.send({ cmd: 'publish', topic: 't', payload: 'x', qos: 0, properties: { ...shared, topicAlias: 1 } })
+  // a rejected client's will would be published instead
+  t.assert.equal((await published).topic, 't')
+})
+
+for (const [name, interval, kept] of [
+  ['non-finite', NaN, 0],
+  ['fractional', 60.5, 1]
+]) {
+  test(`MQTT 5.0 a ${name} session expiry ${kept ? 'keeps' : 'ends'} the session without crashing the broker`, async (t) => {
+    t.plan(1)
+    const { broker, port } = await createServerAndConnect(t)
+    const raw = rawClient(t, port)
+    raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+    await raw.next() // CONNACK
+    raw.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 't', qos: 1 }] })
+    await raw.next() // SUBACK
+    const client = broker.clients.a
+    client.sessionExpiryInterval = interval
+    await new Promise(resolve => client.close(resolve))
+    await delay(10)
+    t.assert.equal((await broker.persistence.subscriptionsByClient({ id: 'a' })).length, kept)
+  })
+}
+
+test('a repeated property is rejected on a v4 client that switches the parser to v5', async (t) => {
+  t.plan(1)
+  const { broker, port } = await createServerAndConnect(t)
+  // a stored subscription makes close() finish after the packets already read have run
+  await broker.persistence.addSubscriptions({ id: 'a' }, [{ topic: 'stored', qos: 1 }])
+  broker.on('publish', (packet, client) => { if (client) t.assert.fail('the PUBLISH must not be routed') })
+  const raw = rawClient(t, port, 4)
+  const connect = protocolVersion => generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion, clientId: 'a', clean: false, keepalive: 0 })
+  raw.raw.write(Buffer.concat([connect(4), connect(5), publishPacket(twice(0x02, 0, 0, 0, 5))]))
+  await raw.closed
+  await delay(20)
+  t.assert.equal(broker.connectedClients, 0)
+})
+
+test('MQTT 5.0 a repeated User Property is accepted [MQTT-3.3.2-18]', async (t) => {
+  t.plan(1)
+  const { broker, port } = await createServerAndConnect(t)
+  const raw = rawClient(t, port)
+  raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0 })
+  await raw.next() // CONNACK
+  const published = new Promise(resolve => broker.on('publish', (packet, client) => { if (client) resolve(packet) }))
+  raw.send({ cmd: 'publish', topic: 't', payload: 'x', qos: 0, properties: { userProperties: { k: ['1', '2'] } } })
+  t.assert.deepEqual([...(await published).properties.userProperties.k], ['1', '2'])
+})
+
 test('MQTT 5.0 SUBSCRIBE with subscriptionIdentifier 0 is rejected with DISCONNECT 0x82', async (t) => {
   t.plan(2)
   const { broker, connect } = await createServerAndConnect(t)
