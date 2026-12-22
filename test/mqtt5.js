@@ -2343,3 +2343,74 @@ test('MQTT 5.0 no-local subscription is left out of the overlap QoS for own publ
   t.assert.equal(delivered.topic, 'a/b')
   t.assert.equal(delivered.qos, 0, 'only the QoS 0 subscription may deliver it')
 })
+
+// [GHSA-qx9p-r7fr-xmm4]
+test('MQTT 5.0 inbound QoS 2 receive window: receiveMaximum holds across a non-clean reconnect', async (t) => {
+  t.plan(9)
+  const { port, broker } = await createServerAndConnect(t, { brokerOptions: { maxInflightInbound: 2 } })
+
+  const c1 = rawClient(t, port)
+  c1.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-cross', clean: true, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  t.assert.equal((await c1.next()).properties?.receiveMaximum, 2, 'maxInflightInbound advertised as receiveMaximum')
+
+  for (const messageId of [1, 2]) {
+    c1.send({ cmd: 'publish', topic: 'q2/x', payload: 'x', qos: 2, messageId })
+    t.assert.equal((await c1.next()).cmd, 'pubrec', `pubrec for message ${messageId}`)
+  }
+  c1.send({ cmd: 'publish', topic: 'q2/x', payload: 'x', qos: 2, messageId: 3 })
+  t.assert.equal((await c1.next()).reasonCode, 0x93, '0x93 past the window on the first connection')
+  await c1.closed
+
+  const c2 = rawClient(t, port)
+  c2.send({ cmd: 'connect', protocolVersion: 5, clientId: 'rw-cross', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+  t.assert.equal((await c2.next()).reasonCode, 0, 'reconnect accepted')
+  t.assert.equal(broker._inboundWindows.get('rw-cross').size, 2, 'the window is kept')
+
+  // a fresh publish past the retained count must be rejected with 0x93, not granted a fresh budget
+  const clientError = once(broker, 'clientError')
+  c2.send({ cmd: 'publish', topic: 'q2/x', payload: 'x', qos: 2, messageId: 10 })
+  t.assert.equal((await c2.next()).reasonCode, 0x93, '0x93 on a fresh id past the retained window')
+  const [, err] = await clientError
+  t.assert.match(err.message, /^receiveMaximum exceeded: 2 /, 'clientError names the applied limit')
+  await c2.closed
+
+  const kept = []
+  for (const messageId of [1, 2, 10]) {
+    try { await broker.persistence.incomingGetPacket({ id: 'rw-cross' }, { messageId }); kept.push(messageId) } catch {}
+  }
+  t.assert.deepEqual(kept, [1, 2], 'only the retained packets are stored, the over-limit one is not')
+})
+
+for (const [name, reconnectExpiry] of [
+  ['an expired session', null],
+  ['a resumed session that ends on close', 0]
+]) {
+  test(`MQTT 5.0 inbound QoS 2 receive window: ${name} leaves no window behind`, async (t) => {
+    const { port, broker } = await createServerAndConnect(t, { brokerOptions: { maxInflightInbound: 2 } })
+    const session = async (clean, sessionExpiryInterval) => {
+      const c = rawClient(t, port)
+      c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean, keepalive: 0, properties: { sessionExpiryInterval } })
+      await c.next() // CONNACK
+      return c
+    }
+    const c1 = await session(true, 1)
+    c1.send({ cmd: 'publish', topic: 'q2/x', payload: 'x', qos: 2, messageId: 1 })
+    t.assert.equal((await c1.next()).cmd, 'pubrec')
+    const expired = once(broker, 'sessionExpired')
+    c1.raw.destroy()
+
+    if (reconnectExpiry === null) {
+      await expired
+    } else {
+      await once(broker, 'clientDisconnect')
+      const c2 = await session(false, reconnectExpiry)
+      t.assert.equal(broker.clients.a._inboundInflight.size, 1, 'the retained packet still counts')
+      const closed = once(broker, 'clientDisconnect')
+      c2.raw.destroy()
+      await closed
+    }
+    await delay(10)
+    t.assert.equal(broker._inboundWindows.size, 0)
+    await t.assert.rejects(broker.persistence.incomingGetPacket({ id: 'a' }, { messageId: 1 }))
+  })
+}

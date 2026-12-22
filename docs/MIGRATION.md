@@ -46,6 +46,17 @@
   `clientReady` may not find it: set it up in `authenticate` or on the `client`
   event, and count clients with `client` and `clientDisconnect`.
 
+### Inbound QoS 2 window (GHSA-qx9p-r7fr-xmm4)
+
+- QoS 2 packets a persistent client left awaiting `PUBREL` still count toward
+  `maxInflightInbound` or `receiveMaximum` after it reconnects. A client that
+  lost its own QoS 2 state never sends those `PUBREL`s, so it can reach the limit
+  and have its QoS 2 publishes refused until it connects clean. See
+  [maxInflightInbound](./Aedes.md#new-aedesoptions).
+- Such a client gets `sessionPresent: true` even without subscriptions.
+- A QoS 2 `PUBLISH` followed by a `DISCONNECT` without waiting for the `PUBREC`
+  may no longer be delivered.
+
 ### MQTT 5.0 properties (GHSA-mq65-c8w6-xmq8)
 
 - A packet that repeats a property, other than User Property, is now rejected
@@ -185,4 +196,5 @@ so an older persistence keeps working — but until your persistence implements
 it, a client reconnecting with `cleanSession` set can still have its first
 colliding `messageId` acknowledged and silently dropped. The level, mongodb and
 redis persistences need a release carrying this method before they are clear;
-check their changelogs.
+check their changelogs. Without it, a clean connect also resets the
+`maxInflightInbound` count while the packets stay stored.

@@ -134,6 +134,8 @@ export class Aedes extends EventEmitter {
     // inherited name ('constructor', '__proto__', ...) must read back as absent
     this.clients = Object.create(null)
     this.brokers = Object.create(null)
+    // clientId -> inbound QoS 2 window of a persistent session; see lib/inbound-window.js
+    this._inboundWindows = new Map()
     // MQTT 5.0: pending session-expiry timers, keyed by clientId. A timer is
     // armed when a client with a finite, non-zero Session Expiry Interval
     // disconnects, and cleared if it reconnects before the timer fires.
