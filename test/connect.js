@@ -2,11 +2,14 @@ import { test } from 'node:test'
 import { once } from 'node:events'
 import {
   checkNoPacket,
+  connect,
   createAndConnect,
   delay,
+  holdUnsubscribe,
   nextPacket,
   rawWrite,
   setup,
+  subscribe,
   withTimeout
 } from './helper.js'
 import http from 'node:http'
@@ -752,6 +755,68 @@ for (const ele of [
     ])
   })
 }
+
+// Drops `s` and holds its close() before finish(), so a same-id client can
+// register while the old close is still in flight
+async function dropAndHoldClose (broker, s) {
+  const { release, restore } = holdUnsubscribe(broker)
+  s.conn.destroy()
+  await new Promise(resolve => setImmediate(resolve))
+  restore()
+  return release
+}
+
+test('a stale close of the old connection does not evict a newer client with the same id', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup' } })
+  await subscribe(t, a, 'foo', 0)
+
+  const release = await dropAndHoldClose(broker, a)
+  t.assert.equal(a.client.closed, true, 'old close started')
+
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup' } })
+  t.assert.equal(broker.clients.dup, b.client, 'new client registered')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  const [gone] = await aDisconnected
+  t.assert.equal(gone, a.client, 'old client still reports clientDisconnect')
+  t.assert.equal(broker.clients.dup, b.client, 'new client still registered')
+  t.assert.equal(b.client.closed, false)
+  t.assert.equal(broker.connectedClients, 1)
+  t.assert.equal(Object.keys(broker.clients).length, 1)
+})
+
+test('a stale close does not evict a client that took over the newer connection', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup' } })
+  await subscribe(t, a, 'foo', 0)
+
+  const release = await dropAndHoldClose(broker, a)
+
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup' } })
+  const c = setup(broker)
+  await connect(c, { connect: { clientId: 'dup' } })
+  t.assert.equal(b.client.closed, true, 'C took over B')
+  t.assert.equal(broker.clients.dup, c.client)
+  t.assert.equal(broker.connectedClients, 2, 'A is still counted until its close finishes')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  const [gone] = await aDisconnected
+  t.assert.equal(gone, a.client)
+  t.assert.equal(broker.clients.dup, c.client, 'C still registered')
+  t.assert.equal(broker.connectedClients, 1)
+  t.assert.equal(Object.keys(broker.clients).length, 1)
+})
 
 // websocket based connections
 test('websocket clients have access to the request object', async (t) => {

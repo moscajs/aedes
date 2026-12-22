@@ -256,7 +256,7 @@ test('clear closed clients when the same clientId is managed by another broker',
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
   // simulate a closed client on the broker
-  broker.clients[clientId] = { closed: true, broker }
+  broker.clients[clientId] = { id: clientId, closed: true, _registered: true, broker }
   broker.connectedClients = 1
 
   await new Promise(resolve => {

@@ -393,6 +393,22 @@ export async function checkNoPacket (t, s, timeoutMs = 10) {
 export function rawWrite (s, rawPacket) {
   s.conn.write(Buffer.from(rawPacket.replace(/ /g, ''), 'hex'))
 }
+
+/**
+ * Holds every broker.unsubscribe callback until release(), so a client whose
+ * close() starts now stays closed but not yet finished (still registered).
+ * Call restore() once that close has started.
+ * @param {Object} broker - The Aedes broker
+ * @returns {Object} { release, restore }
+ */
+export function holdUnsubscribe (broker) {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const unsubscribe = broker.unsubscribe
+  broker.unsubscribe = (topic, func, done) =>
+    unsubscribe.call(broker, topic, func, (...args) => gate.then(() => done(...args)))
+  return { release, restore: () => { broker.unsubscribe = unsubscribe } }
+}
 /**
  * sleep
  */

@@ -248,7 +248,7 @@ export class Aedes extends EventEmitter {
       if (that.clients[clientId] && serverId !== that.id) {
         if (that.clients[clientId].closed) {
           // remove the client from the list if it is already closed
-          that.deleteClient(clientId)
+          that.unregisterClient(that.clients[clientId])
           done()
         } else {
           that.clients[clientId].close(done)
@@ -335,6 +335,7 @@ export class Aedes extends EventEmitter {
     this.clearDelayedWill(client.id)
     this.connectedClients++
     this.clients[client.id] = client
+    client._registered = true
     this.emit('client', client)
     this.publish({
       topic: $SYS_PREFIX + this.id + '/new/clients',
@@ -343,7 +344,9 @@ export class Aedes extends EventEmitter {
   }
 
   unregisterClient (client) {
-    this.deleteClient(client.id)
+    // runs once per registered client, so connectedClients stays balanced
+    if (!client._registered) return
+    this.deleteClient(client)
     this.emit('clientDisconnect', client)
     this.publish({
       topic: $SYS_PREFIX + this.id + '/disconnect/clients',
@@ -351,9 +354,13 @@ export class Aedes extends EventEmitter {
     }, noop)
   }
 
-  deleteClient (clientId) {
+  deleteClient (client) {
+    client._registered = false
     this.connectedClients--
-    delete this.clients[clientId]
+    // a newer connection with the same id may already hold the slot
+    if (this.clients[client.id] === client) {
+      delete this.clients[client.id]
+    }
   }
 
   // MQTT 5.0: clamp a client-requested Session Expiry Interval (seconds) to the
