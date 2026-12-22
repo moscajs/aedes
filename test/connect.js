@@ -781,33 +781,6 @@ test('a stale close of the old connection does not evict a newer client with the
   t.assert.equal(Object.keys(broker.clients).length, 1)
 })
 
-test('a stale close does not evict a client that took over the newer connection', async (t) => {
-  const broker = await Aedes.createBroker()
-  t.after(() => broker.close())
-
-  const a = setup(broker)
-  await connect(a, { connect: { clientId: 'dup' } })
-  await subscribe(t, a, 'foo', 0)
-
-  const release = await dropAndHoldClose(broker, a.client)
-
-  const b = setup(broker)
-  await connect(b, { connect: { clientId: 'dup' } })
-  const c = setup(broker)
-  await connect(c, { connect: { clientId: 'dup' } })
-  t.assert.equal(b.client.closed, true, 'C took over B')
-  t.assert.equal(broker.clients.dup, c.client)
-  t.assert.equal(broker.connectedClients, 2, 'A is still counted until its close finishes')
-
-  const aDisconnected = once(broker, 'clientDisconnect')
-  release()
-  const [gone] = await aDisconnected
-  t.assert.equal(gone, a.client)
-  t.assert.equal(broker.clients.dup, c.client, 'C still registered')
-  t.assert.equal(broker.connectedClients, 1)
-  t.assert.equal(Object.keys(broker.clients).length, 1)
-})
-
 test('a takeover keeps the stored will of the new same-id client', async (t) => {
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())

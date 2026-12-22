@@ -372,6 +372,31 @@ test('MQTT 5.0 a stale close does not arm its delayed will under a newer same-id
   t.assert.equal(broker.delayedWills.has('dup'), false, 'no delayed will while B is online [MQTT-3.1.3-9]')
 })
 
+test('MQTT 5.0 a stale close does not cancel the delayed will of a newer client that already left', async (t) => {
+  const { broker, connect } = await createServerAndConnect(t)
+  const will = (topic, willDelayInterval) => ({ topic, payload: topic, qos: 0, retain: false, properties: { willDelayInterval } })
+
+  const a = connect({ clientId: 'dup', reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 }, will: will('will/a', 60) })
+  await once(a, 'connect')
+  await a.subscribeAsync('a/topic')
+  const aClient = broker.clients.dup
+  const release = await dropAndHoldClose(broker, aClient)
+
+  const b = connect({ clientId: 'dup', reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 }, will: will('will/b', 1) })
+  await once(b, 'connect')
+  const bClient = broker.clients.dup
+  const bDisconnected = once(broker, 'clientDisconnect')
+  bClient.conn.destroy()
+  await bDisconnected
+
+  const willB = new Promise(resolve => broker.on('publish', (packet) => {
+    if (packet.topic === 'will/b') resolve(true)
+  }))
+  release()
+  const fired = await Promise.race([willB, delay(3000, false)])
+  t.assert.equal(fired, true, "B's delayed will still fires after A's stale close")
+})
+
 test('MQTT 5.0 will delay interval defers the will, then publishes it', async (t) => {
   t.plan(2)
   const { connect } = await createServerAndConnect(t)
