@@ -1331,6 +1331,51 @@ for (const ele of [
   })
 }
 
+test('packets split into several buffered chunks are all parsed', async (t) => {
+  t.plan(4)
+
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const s = setup(broker)
+  // CONNECT (v4, clean, clientId 'split') then PINGREQ, one byte per write so
+  // every chunk is queued before the first 'readable' event fires
+  for (const byte of '10 11 00 04 4D 51 54 54 04 02 00 00 00 05 73 70 6C 69 74 C0 00'.split(' ')) {
+    rawWrite(s, byte)
+  }
+
+  const connack = await nextPacketWithTimeOut(s, 1000)
+  t.assert.ok(connack, 'timed out waiting for CONNACK')
+  t.assert.equal(connack.returnCode, 0, 'connection accepted')
+  const pingresp = await nextPacketWithTimeOut(s, 1000)
+  t.assert.ok(pingresp, 'timed out waiting for PINGRESP')
+  t.assert.equal(pingresp.cmd, 'pingresp', 'PINGREQ in a later chunk handled')
+})
+
+test('PINGREQs buffered behind a rejecting v5 PUBREC are all answered', async (t) => {
+  t.plan(4)
+
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const s = setup(broker)
+  // cmd: 'connect', protocolVersion: 5, clean: true, clientId: '', keepalive: 0
+  rawWrite(s, '10 0D 00 04 4D 51 54 54 05 02 00 00 00 00 00')
+  await nextPacket(s)
+
+  // the v5 PUBREC with reason 0x80 calls done() synchronously while two
+  // PINGREQs are still buffered as separate chunks
+  rawWrite(s, '50 03 00 01 80')
+  rawWrite(s, 'C0 00')
+  rawWrite(s, 'C0 00')
+
+  for (let i = 1; i <= 2; i++) {
+    const packet = await nextPacketWithTimeOut(s, 1000)
+    t.assert.ok(packet, `timed out waiting for PINGRESP ${i}`)
+    t.assert.equal(packet.cmd, 'pingresp', `PINGRESP ${i} received`)
+  }
+})
+
 test('a stale close of the old connection does not evict a newer client with the same id', async (t) => {
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
