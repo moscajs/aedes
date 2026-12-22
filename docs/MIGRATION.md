@@ -18,6 +18,99 @@
 - mqtt-packet 10 adds `@platformatic/dynamic-buffer`, licensed Apache-2.0, as
   a production dependency.
 
+## Upgrading to 2.2.0
+
+### Nothing runs or is sent before the CONNACK (GHSA-7fg2-vgwf-q8pw)
+
+- Packets a client sends while its CONNECT is still being handled
+  (`preConnect`, `authenticate`, persistence) are held. They run in the order
+  they were sent once the CONNACK has gone out, and never run if the CONNECT
+  is rejected. They count toward `queueLimit`, which bounds packets, not
+  bytes: with a slow `preConnect`, also set `maximumPacketSize`.
+- Packets the broker sends to a client before its CONNACK, such as a
+  `client.publish` from `preConnect`, `authenticate` or the `client` event,
+  or the SUBACK and retained messages of a `client.subscribe` made there,
+  are held and sent right after the CONNACK. If the CONNECT is rejected they
+  are not sent (a stored QoS 1 or 2 message stays for the next session); see [client.publish](./Client.md#clientpublish-packet-callback)
+  for how the failure is reported.
+- A `preConnect` or `authenticate` handler that waits for such a write's
+  callback before calling its own callback now never finishes, because the
+  CONNACK waits for the handler. Call the handler's callback without waiting.
+  Such a client stays connected with no CONNACK and no error: `connectTimeout`
+  ends when the CONNECT arrives.
+- A `preConnect` that calls `callback(null, false)` now closes the connection,
+  with no CONNACK and no event. It used to leave the socket open.
+- Packets a client sent right behind its CONNECT now run before `clientReady`,
+  with `client.connected` still `false`, and `clientReady` is not emitted if the
+  client is gone by then. An `authorizePublish` that reads state set up in
+  `clientReady` may not find it: set it up in `authenticate` or on the `client`
+  event, and count clients with `client` and `clientDisconnect`.
+
+### Inbound QoS 2 window (GHSA-qx9p-r7fr-xmm4)
+
+- QoS 2 packets a persistent client left awaiting `PUBREL` still count toward
+  `maxInflightInbound` or `receiveMaximum` after it reconnects. A client that
+  lost its own QoS 2 state never sends those `PUBREL`s, so it can reach the limit
+  and have its QoS 2 publishes refused until it connects clean. See
+  [maxInflightInbound](./Aedes.md#new-aedesoptions).
+- Such a client gets `sessionPresent: true` even without subscriptions.
+- A QoS 2 `PUBLISH` followed by a `DISCONNECT` without waiting for the `PUBREC`
+  may no longer be delivered.
+
+### MQTT 5.0 properties (GHSA-mq65-c8w6-xmq8)
+
+- A packet that repeats a property, other than User Property, is now rejected
+  with reason code `0x82`.
+- A `PUBLISH` or a will with a property that is not allowed there, such as
+  `sessionExpiryInterval`, is now rejected with `0x81`. It used to be forwarded
+  to subscribers. A client `PUBLISH` with a `subscriptionIdentifier` gets `0x82`:
+  a client that republishes a message it received must remove that property.
+- A rejected `CONNECT` gets a `CONNACK` and a `connectionError`; any other packet
+  a `DISCONNECT` and a `clientError`.
+- Retained and queued messages stored by an older version keep such properties.
+  Clear or replace those messages if a subscriber has trouble with them.
+
+### Rewritten subscriptions (GHSA-x8rc-25gc-j3c3)
+
+When `authorizeSubscribe` passes a new object with a different `topic`,
+retained messages are now looked up with that topic, and the `subscribe` event
+and `$SYS/<aedes.id>/new/subscribes` report it. Previously they used the filter
+the client sent. The objects passed to `client.subscribe()` no longer get the
+granted `qos` written into them.
+
+When `authorizeSubscribe` rewrites the topic of a stored filter on session
+restore, the granted filter now replaces it in persistence. Before, the old
+filter stayed and kept queuing offline messages.
+
+- Before replacing the filter, aedes calls `authorizeSubscribe` once more with
+  the granted one, and the answer decides:
+  - unchanged: it replaces the old filter;
+  - denied: the old filter is removed and nothing is stored in its place;
+  - rewritten again (a plain prefix such as `'tenant/' + topic`) or an error: the
+    old filter stays, and keeps queuing offline messages that are delivered on
+    every reconnect. Make the rewrite skip topics it already rewrote, see
+    [authorizeSubscribe](./Aedes.md#handler-authorizesubscribe-client-subscription-callback),
+    or drop those messages in `authorizeForward`.
+- Messages already queued for the old filter are still delivered on the
+  reconnect that replaces it; use `authorizeForward` to drop them.
+- The replacement is permanent: after reverting the rewrite, clients must
+  subscribe again to get the original filter back.
+- A change of only `qos` on restore is not written to persistence.
+
+### Will messages (GHSA-mmg5-33wx-2rf9)
+
+- A `CONNECT` whose Will topic is empty, contains `+` or `#`, or has more than
+  `maxTopicLevels` levels is now rejected with a `connectionError`. An MQTT 5.0
+  client gets a `CONNACK` with reason code `0x90`; older clients get none.
+  Such a client used to connect.
+- A will left by a dead broker is tried once and then removed. If publishing
+  fails, the broker emits `error`, with the will's `clientId`, `brokerId` and
+  `topic` on the error, and does not try again. If `authorizePublish`
+  denies it or fails, or its topic is invalid, it is dropped with no event.
+- A published will no longer carries `willDelayInterval`, which is not allowed
+  in a `PUBLISH`. `authorizePublish` still sees it. A retained will stored by an
+  older version keeps it until the retained message is replaced or cleared.
+
 ## Upgrading to 1.3.0
 
 Version 1.3.0 fixes three security advisories. No API is removed; the notes
@@ -144,4 +237,5 @@ so an older persistence keeps working — but until your persistence implements
 it, a client reconnecting with `cleanSession` set can still have its first
 colliding `messageId` acknowledged and silently dropped. The level, mongodb and
 redis persistences need a release carrying this method before they are clear;
-check their changelogs.
+check their changelogs. Without it, a clean connect also resets the
+`maxInflightInbound` count while the packets stay stored.

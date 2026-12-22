@@ -5,12 +5,14 @@ import {
   connect,
   createAndConnect,
   createPubSub,
+  delay,
   nextPacket,
   nextPacketWithTimeOut,
   publish,
   rawWrite,
   setup,
   subscribe,
+  withTimeout,
 } from './helper.js'
 import { Aedes } from '../aedes.js'
 import handle from '../lib/handlers/pubrec.js'
@@ -1146,4 +1148,309 @@ test('QoS 2 inbound: a bad maxInflightInbound falls back to the default, it does
     t.assert.equal(broker.maxInflightInbound, 1000, `${String(bad)} -> default`)
     await broker.close()
   }
+})
+
+// [GHSA-qx9p-r7fr-xmm4] the inbound window belongs to the session, not the connection
+const persistent = { clean: false, clientId: 'abcde' }
+const retainedSize = broker => broker._inboundWindows.get(persistent.clientId)?.size ?? 0
+
+async function reconnect (broker, opts = persistent) {
+  const s = setup(broker)
+  const connack = await connect(s, { connect: { ...opts } })
+  return Object.assign(s, { connack })
+}
+
+function publishQoS2 (s, messageId) {
+  s.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, messageId })
+}
+
+async function fill (t, s, ids) {
+  for (const messageId of ids) {
+    publishQoS2(s, messageId)
+    const packet = await nextPacket(s)
+    t.assert.equal(packet.cmd, 'pubrec', `PUBREC for messageId ${messageId}`)
+  }
+}
+
+async function drop (s) {
+  const closed = once(s.client.conn, 'close')
+  s.conn.destroy()
+  await closed
+  await delay(5)
+}
+
+async function assertRefused (t, s, messageId, limit) {
+  const refused = withTimeout(once(s.broker, 'clientError'), 1000, [])
+  publishQoS2(s, messageId)
+  const [, err] = await refused
+  t.assert.match(err?.message ?? 'accepted', new RegExp(`^maxInflightInbound exceeded: ${limit} `))
+}
+
+async function storedIds (broker, max) {
+  const ids = []
+  for (let messageId = 1; messageId <= max; messageId++) {
+    await broker.persistence.incomingGetPacket({ id: persistent.clientId }, { messageId }).then(() => ids.push(messageId), () => {})
+  }
+  return ids
+}
+
+// also a client with no subscriptions: on sessionPresent 0 it would discard its state
+// and never send the PUBRELs [MQTT-3.2.2-5]
+test('QoS 2 inbound: maxInflightInbound holds across a non-clean reconnect until PUBREL', async (t) => {
+  const s1 = await createAndConnect(t, { broker: { maxInflightInbound: 2 }, connect: { ...persistent } })
+  const broker = s1.broker
+  await fill(t, s1, [1, 2])
+  await drop(s1)
+
+  const s2 = await reconnect(broker)
+  t.assert.equal(s2.connack.sessionPresent, true)
+  await assertRefused(t, s2, 10, 2)
+  t.assert.deepEqual(await storedIds(broker, 10), [1, 2])
+
+  const s3 = await reconnect(broker)
+  for (const messageId of [1, 2]) {
+    s3.inStream.write({ cmd: 'pubrel', messageId })
+    t.assert.equal((await nextPacket(s3)).cmd, 'pubcomp')
+  }
+  t.assert.equal(broker._inboundWindows.size, 0, 'an empty window is not kept')
+  await drop(s3)
+
+  const s4 = await reconnect(broker)
+  t.assert.equal(s4.connack.sessionPresent, false)
+  await fill(t, s4, [11, 12])
+})
+
+test('QoS 2 inbound: the cap holds when connections overlap while publishes are being authorized', async (t) => {
+  const LIMIT = 5
+  const broker = await Aedes.createBroker({
+    maxInflightInbound: LIMIT,
+    authorizePublish: (client, packet, cb) => setTimeout(cb, 50, null)
+  })
+  t.after(() => broker.close())
+
+  for (let round = 0; round < 6; round++) {
+    const s = await reconnect(broker)
+    for (let i = 1; i <= LIMIT; i++) publishQoS2(s, round * LIMIT + i)
+    await delay(5) // take over before the authorizations finish
+  }
+  await delay(100)
+  t.assert.equal((await storedIds(broker, 6 * LIMIT)).length, LIMIT)
+})
+
+test('QoS 2 inbound: taking over a live clean session starts with an empty window', async (t) => {
+  const s1 = await createAndConnect(t, {
+    broker: { maxInflightInbound: 2 },
+    connect: { ...persistent, clean: true }
+  })
+  await fill(t, s1, [1, 2])
+  const s2 = await reconnect(s1.broker)
+  t.assert.equal(s2.connack.sessionPresent, false)
+  await fill(t, s2, [3, 4])
+})
+
+test('QoS 2 inbound: a clean connect discards the retained window', async (t) => {
+  const s1 = await createAndConnect(t, { broker: { maxInflightInbound: 2 }, connect: { ...persistent } })
+  await fill(t, s1, [1, 2])
+  await drop(s1)
+  await drop(await reconnect(s1.broker, { ...persistent, clean: true }))
+  t.assert.equal(retainedSize(s1.broker), 0)
+  await fill(t, await reconnect(s1.broker), [3, 4])
+})
+
+test('QoS 2 inbound: packets another broker released stop counting at the limit', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxInflightInbound: 2 }, connect: { ...persistent } })
+  await fill(t, s, [1, 2])
+  // as a PUBREL handled by a broker sharing this persistence would
+  await s.broker.persistence.incomingDelPacket({ id: persistent.clientId }, { messageId: 1 })
+  await fill(t, s, [3])
+  await assertRefused(t, s, 4, 2)
+})
+
+test('QoS 2 inbound: a packet still being stored keeps its slot at the limit', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxInflightInbound: 1 }, connect: { ...persistent } })
+  const { persistence } = s.broker
+  const store = persistence.incomingStorePacket.bind(persistence)
+  persistence.incomingStorePacket = async (client, packet) => {
+    await delay(50)
+    return store(client, packet)
+  }
+  publishQoS2(s, 1)
+  await delay(10)
+  await assertRefused(t, s, 2, 1)
+  await delay(60)
+  t.assert.deepEqual(await storedIds(s.broker, 2), [1])
+  t.assert.equal(retainedSize(s.broker), 1)
+})
+
+test('QoS 2 inbound: a packet still being stored keeps its slot across a reconnect', async (t) => {
+  t.plan(2)
+  const s = await createAndConnect(t, { connect: { ...persistent } })
+  const { persistence } = s.broker
+  const store = persistence.incomingStorePacket.bind(persistence)
+  const gate = Promise.withResolvers()
+  const storing = Promise.withResolvers()
+  persistence.incomingStorePacket = async (client, packet) => {
+    storing.resolve()
+    await gate.promise
+    return store(client, packet)
+  }
+  publishQoS2(s, 1)
+  await storing.promise
+  await drop(s)
+  const { connack } = await reconnect(s.broker)
+  t.assert.equal(connack.sessionPresent, true)
+  t.assert.equal(retainedSize(s.broker), 1)
+  gate.resolve()
+})
+
+test('QoS 2 inbound: a failed store gives the slot back to the session', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxInflightInbound: 1 }, connect: { ...persistent } })
+  const { persistence } = s.broker
+  const store = persistence.incomingStorePacket
+  persistence.incomingStorePacket = async () => { throw new Error('store down') }
+  const failed = once(s.broker, 'clientError')
+  publishQoS2(s, 1)
+  await failed
+  persistence.incomingStorePacket = store
+  t.assert.equal(retainedSize(s.broker), 0)
+  await fill(t, await reconnect(s.broker), [2])
+})
+
+test('a rejected clean CONNECT does not wipe the QoS 2 state of the session it names', async (t) => {
+  const s = await createAndConnect(t, {
+    broker: { authenticate: (client, username, password, cb) => cb(null, password.toString() === 'good') },
+    connect: { ...persistent, password: 'good' }
+  })
+  await fill(t, s, [1])
+
+  const intruder = setup(s.broker)
+  const closed = once(intruder.client.conn, 'close')
+  await connect(intruder, { connect: { ...persistent, clean: true, password: 'bad' }, verifyReturnedOk: false })
+  await closed
+  await delay(5)
+
+  t.assert.deepEqual(await storedIds(s.broker, 1), [1])
+  t.assert.equal(retainedSize(s.broker), 1)
+})
+
+test('QoS 2 inbound: a DUP of a packet still being stored takes no second slot', async (t) => {
+  t.plan(2)
+  const s = await createAndConnect(t, { broker: { maxInflightInbound: 1 }, connect: { ...persistent } })
+  const { persistence } = s.broker
+  const store = persistence.incomingStorePacket.bind(persistence)
+  persistence.incomingStorePacket = async (client, packet) => {
+    await delay(30)
+    return store(client, packet)
+  }
+  s.broker.on('clientError', (client, err) => t.assert.fail(err))
+  publishQoS2(s, 1)
+  await delay(5)
+  s.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, messageId: 1, dup: true })
+  t.assert.equal((await nextPacket(s)).cmd, 'pubrec')
+  await delay(40)
+  t.assert.equal(retainedSize(s.broker), 1)
+})
+
+test('QoS 2 inbound: a slow PUBREL does not free the slot of the same id stored again', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxInflightInbound: 1 }, connect: { ...persistent } })
+  const { persistence } = s.broker
+  await fill(t, s, [1])
+  const del = persistence.incomingDelPacket.bind(persistence)
+  // the delete is visible before it is acknowledged, as with a replicated store
+  persistence.incomingDelPacket = async (client, packet) => {
+    await del(client, packet)
+    await delay(30)
+  }
+  s.inStream.write({ cmd: 'pubrel', messageId: 1 })
+  await delay(5)
+  publishQoS2(s, 1)
+  t.assert.equal((await nextPacket(s)).cmd, 'pubrec')
+  t.assert.equal((await nextPacket(s)).cmd, 'pubcomp')
+  t.assert.equal(retainedSize(s.broker), 1)
+  await assertRefused(t, s, 2, 1)
+})
+
+test('QoS 2 inbound: a connection checks the store once, however often it reaches the limit', async (t) => {
+  const LIMIT = 10
+  const s = await createAndConnect(t, { broker: { maxInflightInbound: LIMIT }, connect: { ...persistent } })
+  await fill(t, s, Array.from({ length: LIMIT }, (_, i) => i + 1))
+  const { persistence } = s.broker
+  const get = persistence.incomingGetPacket.bind(persistence)
+  let reads = 0
+  persistence.incomingGetPacket = (...args) => { reads++; return get(...args) }
+  // the PUBREL frees a slot during the check, so the first round is not refused
+  for (let i = 1; i <= 5 && !s.client.closed; i++) {
+    publishQoS2(s, 100 + i)
+    s.inStream.write({ cmd: 'pubrel', messageId: i })
+    await delay(5)
+  }
+  t.assert.ok(reads > LIMIT, 'the store is checked')
+  t.assert.ok(reads <= LIMIT + 10, `${reads} reads`) // plus one for each packet sent
+})
+
+test('QoS 2 inbound: a reconnect reads the store only up to the first packet still held', async (t) => {
+  const s = await createAndConnect(t, { connect: { ...persistent } })
+  await fill(t, s, [1, 2, 3, 4, 5])
+  await drop(s)
+  const { persistence } = s.broker
+  await persistence.incomingDelPacket({ id: persistent.clientId }, { messageId: 1 })
+  const get = persistence.incomingGetPacket.bind(persistence)
+  const reads = []
+  persistence.incomingGetPacket = (client, packet) => { reads.push(packet.messageId); return get(client, packet) }
+  const { connack } = await reconnect(s.broker)
+  t.assert.equal(connack.sessionPresent, true)
+  t.assert.deepEqual(reads, [1, 2])
+  t.assert.equal(retainedSize(s.broker), 4)
+})
+
+test('QoS 2 inbound: the check at connect does not replace the one at the limit', async (t) => {
+  const s1 = await createAndConnect(t, { broker: { maxInflightInbound: 2 }, connect: { ...persistent } })
+  await fill(t, s1, [1, 2])
+  await drop(s1)
+  const s2 = await reconnect(s1.broker)
+  await s1.broker.persistence.incomingDelPacket({ id: persistent.clientId }, { messageId: 2 })
+  await fill(t, s2, [3])
+  t.assert.deepEqual(await storedIds(s1.broker, 3), [1, 3])
+})
+
+test('QoS 2 inbound: sessionPresent is 0 once another broker has ended the session', async (t) => {
+  const s = await createAndConnect(t, { connect: { ...persistent } })
+  await fill(t, s, [1])
+  await drop(s)
+  await s.broker.persistence.cleanIncoming({ id: persistent.clientId })
+  const { connack } = await reconnect(s.broker)
+  t.assert.equal(connack.sessionPresent, false)
+  t.assert.equal(s.broker._inboundWindows.size, 0)
+})
+
+for (const clean of [true, false]) {
+  test(`QoS 2 inbound: a client closed while a publish is authorized stores nothing [clean=${clean}]`, async (t) => {
+    const s = await createAndConnect(t, {
+      broker: { authorizePublish: (client, packet, cb) => setTimeout(cb, 20, null) },
+      connect: { ...persistent, clean }
+    })
+    publishQoS2(s, 1)
+    await delay(5)
+    await drop(s)
+    await delay(40)
+    t.assert.deepEqual(await storedIds(s.broker, 1), [])
+    t.assert.equal(s.broker._inboundWindows.size, 0)
+  })
+}
+
+test('QoS 2 inbound: a failed store of a replaced connection keeps the slot of its successor', async (t) => {
+  const s1 = await createAndConnect(t, { connect: { ...persistent } })
+  const { persistence } = s1.broker
+  const store = persistence.incomingStorePacket
+  const failing = Promise.withResolvers()
+  persistence.incomingStorePacket = () => failing.promise
+  publishQoS2(s1, 1)
+  await delay(5)
+  persistence.incomingStorePacket = store
+  await reconnect(s1.broker, { ...persistent, clean: true })
+  const s3 = await reconnect(s1.broker)
+  await fill(t, s3, [1])
+  failing.reject(new Error('store down'))
+  await delay(10)
+  t.assert.equal(retainedSize(s1.broker), 1)
 })

@@ -174,7 +174,7 @@ test('emit subscribe event if unrecognized params in subscribe packet structure'
 
   const checkSubscribe = async () => {
     const [subscriptions, client] = await once(s.broker, 'subscribe')
-    t.assert.equal(subscriptions, subs)
+    t.assert.deepEqual(subscriptions, subs)
     t.assert.deepEqual(client, s.client)
   }
 
