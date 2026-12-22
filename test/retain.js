@@ -307,6 +307,38 @@ test('new QoS 0 subscribers receive downgraded QoS 1 retained messages when clea
   t.assert.equal(broker.counter, 9)
 })
 
+// [MQTT-3.3.5-1] a wildcard subscription caps retained messages at its granted QoS
+for (const filter of ['hello/#', 'hello/+', '#']) {
+  test(`new QoS 0 subscribers to ${filter} receive downgraded QoS 1 retained messages`, async (t) => {
+    const publisher = await createAndConnect(t)
+    const broker = publisher.broker
+
+    await publish(t, publisher, {
+      cmd: 'publish',
+      topic: 'hello/world',
+      payload: 'world',
+      qos: 1,
+      retain: true,
+      messageId: 42
+    })
+
+    const subscriber = setup(broker)
+    await connect(subscriber)
+    await subscribe(t, subscriber, filter, 0)
+    const packet = await nextPacket(subscriber)
+    delete packet.messageId
+    t.assert.deepEqual(structuredClone(packet), {
+      cmd: 'publish',
+      topic: 'hello/world',
+      payload: Buffer.from('world'),
+      qos: 0,
+      retain: true,
+      dup: false,
+      length: 18
+    }, 'packet must match')
+  })
+}
+
 // [MQTT-3.3.1-10]
 test('clean retained messages', async (t) => {
   t.plan(4)

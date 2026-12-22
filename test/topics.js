@@ -8,7 +8,7 @@ import {
   nextPacket,
   subscribe,
 } from './helper.js'
-import { topicLevelCount, validateTopic } from '../lib/utils.js'
+import { topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
 
 test('validation of `null` topic', (t) => {
   // issue #780
@@ -209,7 +209,6 @@ test('Overlapped topics with same QoS', async (t) => {
 })
 
 // [MQTT-3.3.5-1]
-// FIXME: The broker currently delivers at first subscription's QoS (0), not max QoS (2)
 test('deliver overlapped topics respecting the maximum QoS of all the matching subscriptions - QoS 0 publish', async (t) => {
   t.plan(4)
 
@@ -232,7 +231,6 @@ test('deliver overlapped topics respecting the maximum QoS of all the matching s
 })
 
 // [MQTT-3.3.5-1]
-// FIXME: The broker currently delivers at first subscription's QoS (0), not max QoS (2)
 test('deliver overlapped topics respecting the maximum QoS of all the matching subscriptions - QoS 2 publish', async (t) => {
   t.plan(8)
 
@@ -242,13 +240,12 @@ test('deliver overlapped topics respecting the maximum QoS of all the matching s
     { topic: 'hello/#', qos: 2 }]
   const { messageId, ...pubPacket } = await subscribeMultipleAndPublish(t, publisher, subscriber, 2, sub)
 
-  // Broker currently delivers at first subscription's QoS (0), not max QoS (2)
   const expected = {
     ...pubPacket,
     payload: Buffer.from(pubPacket.payload),
-    qos: 0,
+    qos: 2,
     dup: false,
-    length: 18,
+    length: 20,
     retain: false
   }
 
@@ -293,6 +290,76 @@ test('Overlapped topics with QoS downgrade', async (t) => {
   }
   const packet = await nextPacket(subscriber)
   t.assert.deepEqual(structuredClone(packet), expected, 'packet must match')
+})
+
+// [MQTT-3.3.5-1] a wildcard subscription caps the delivered QoS at its granted QoS
+for (const topic of ['hello/world', 'hello/#', 'hello/+', '#']) {
+  test(`QoS 2 publish is delivered at QoS 1 on a QoS 1 subscription to ${topic}`, async (t) => {
+    const { publisher, subscriber } = await createPubSub(t)
+    const { messageId, ...pubPacket } = await subscribeMultipleAndPublish(t, publisher, subscriber, 2, [{ topic, qos: 1 }])
+
+    const pubrec = await nextPacket(publisher)
+    t.assert.equal(pubrec.cmd, 'pubrec')
+
+    const packet = await nextPacket(subscriber)
+    delete packet.messageId
+    t.assert.deepEqual(structuredClone(packet), {
+      ...pubPacket,
+      payload: Buffer.from(pubPacket.payload),
+      qos: 1,
+      dup: false,
+      length: 20,
+      retain: false
+    }, 'packet must match')
+  })
+}
+
+// [MQTT-3.3.5-1] a lower-QoS exact subscription does not downgrade an overlapping wildcard one
+for (const sub of [
+  [{ topic: 'hello/#', qos: 1 }, { topic: 'hello/world', qos: 0 }],
+  [{ topic: 'hello/world', qos: 0 }, { topic: 'hello/#', qos: 1 }]
+]) {
+  test(`overlapped ${sub.map(s => s.topic + ' QoS ' + s.qos).join(' + ')} deliver at QoS 1`, async (t) => {
+    const { publisher, subscriber } = await createPubSub(t)
+    const { messageId, ...pubPacket } = await subscribeMultipleAndPublish(t, publisher, subscriber, 1, sub)
+
+    const puback = await nextPacket(publisher)
+    t.assert.equal(puback.cmd, 'puback')
+
+    const packet = await nextPacket(subscriber)
+    delete packet.messageId
+    t.assert.deepEqual(structuredClone(packet), {
+      ...pubPacket,
+      payload: Buffer.from(pubPacket.payload),
+      qos: 1,
+      dup: false,
+      length: 20,
+      retain: false
+    }, 'packet must match')
+    await checkNoPacket(t, subscriber, 10)
+  })
+}
+
+test('topicMatches follows the MQTT topic filter rules', (t) => {
+  const cases = [
+    ['a/b', 'a/b', true],
+    ['a/b', 'a/c', false],
+    ['a/+', 'a/b', true],
+    ['a/+', 'a/b/c', false],
+    ['a/+', 'a/', true],
+    ['+/+', '/b', true],
+    ['a/#', 'a', true],
+    ['a/#', 'a/b/c', true],
+    ['a/#', 'b/c', false],
+    ['#', 'a/b', true],
+    ['a/b/c', 'a/b', false],
+    ['#', '$SYS/x', false],
+    ['+/x', '$SYS/x', false],
+    ['$SYS/#', '$SYS/x', true]
+  ]
+  for (const [filter, topic, expected] of cases) {
+    t.assert.equal(topicMatches(filter, topic), expected, `${filter} vs ${topic}`)
+  }
 })
 
 // GHSA-xxqp-5qx8-gj5q: a remote client could crash the broker by sending a
