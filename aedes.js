@@ -348,7 +348,7 @@ export class Aedes extends EventEmitter {
       // over; tell the old v5 connection with reason code 0x8E (Session taken
       // over) before closing it. Mark the id as in-flight so the old client's
       // close doesn't expire/wipe the session this connection is resuming.
-      this._takingOver.set(client.id, client._cleanStart === true)
+      this._takingOver.set(client.id, client._cleanStart)
       this.clients[client.id].disconnect({ reasonCode: ReasonCodes.SESSION_TAKEN_OVER }, function closeClient () {
         that._finishRegisterClient(client)
       })
@@ -359,7 +359,7 @@ export class Aedes extends EventEmitter {
 
   _finishRegisterClient (client) {
     // Reconnecting before the session expires cancels the pending expiry and
-    // any delayed will (the session continues, so the will is not sent).
+    // any delayed will: a resumed session continues, so its will is not sent.
     this._takingOver.delete(client.id)
     this.clearSessionExpiry(client.id)
     // Clean Start ends the previous session, so its delayed will is sent now (§3.1.3.2.2)
