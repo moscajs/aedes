@@ -862,13 +862,13 @@ test('disconnect and two retain messages with QoS 1 [clean=false]', async (t) =>
 })
 
 // a retained-on-subscribe delivery to a persistent session is tracked like a live one
-async function retainedOnSubscribe (t, qos, subQos = qos) {
+async function retainedOnSubscribe (t, qos, subQos = qos, filter = 'hello') {
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
   await new Promise(resolve => broker.publish({ topic: 'hello', payload: Buffer.from('world'), qos, retain: true }, resolve))
   const subscriber = setup(broker)
   await connect(subscriber, { connect: { clean: false, clientId: 'abcde' } })
-  await subscribe(t, subscriber, 'hello', subQos)
+  await subscribe(t, subscriber, filter, subQos)
   const packet = await nextPacket(subscriber)
   t.assert.equal(packet.retain, true, 'retained-on-subscribe has RETAIN=1')
   return { broker, subscriber, packet }
@@ -911,13 +911,15 @@ test('QoS 2 retained-on-subscribe message gets a PUBREL after PUBREC [clean=fals
   t.assert.deepEqual(errors, [])
 })
 
-test('QoS 1 retained message delivered at QoS 0 is not queued [clean=false]', async (t) => {
-  const { broker, subscriber, packet } = await retainedOnSubscribe(t, 1, 0)
-  t.assert.equal(packet.qos, 0)
-  subscriber.conn.destroy()
-  await delay(10)
+for (const filter of ['hello', '+']) {
+  test(`QoS 1 retained message delivered at QoS 0 to ${filter} is not queued [clean=false]`, async (t) => {
+    const { broker, subscriber, packet } = await retainedOnSubscribe(t, 1, 0, filter)
+    t.assert.equal(packet.qos, 0)
+    subscriber.conn.destroy()
+    await delay(10)
 
-  const subscriber2 = setup(broker)
-  await connect(subscriber2, { connect: { clean: false, clientId: 'abcde' } })
-  await checkNoPacket(t, subscriber2, 100)
-})
+    const subscriber2 = setup(broker)
+    await connect(subscriber2, { connect: { clean: false, clientId: 'abcde' } })
+    await checkNoPacket(t, subscriber2, 100)
+  })
+}
