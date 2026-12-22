@@ -234,7 +234,7 @@ test('MQTT 5.0 subscription identifier survives a non-clean reconnect', async (t
 })
 
 // subscribe, go offline, publish QoS 1, resume: return the queued PUBLISH
-async function queuedAfterResume (t, clientId, filter, topic, subscribeProperties) {
+async function queuedAfterResume (t, { clientId, filter, topic = filter, subscribeProperties }) {
   const { connect } = await createServerAndConnect(t)
   const session = { clientId, clean: false, properties: { sessionExpiryInterval: 60 } }
   const first = connect(session)
@@ -257,19 +257,19 @@ async function queuedAfterResume (t, clientId, filter, topic, subscribePropertie
 
 test('MQTT 5.0 queued message carries the Subscription Identifier on resume', async (t) => {
   t.plan(1)
-  const packet = await queuedAfterResume(t, 'si-queued', 'si/queued', 'si/queued', { subscriptionIdentifier: 7 })
+  const packet = await queuedAfterResume(t, { clientId: 'si-queued', filter: 'si/queued', subscribeProperties: { subscriptionIdentifier: 7 } })
   t.assert.equal(packet.properties?.subscriptionIdentifier, 7)
 })
 
 test('MQTT 5.0 queued message matched by a wildcard filter carries its Subscription Identifier', async (t) => {
   t.plan(1)
-  const packet = await queuedAfterResume(t, 'si-queued-wild', 'si/#', 'si/a/b', { subscriptionIdentifier: 3 })
+  const packet = await queuedAfterResume(t, { clientId: 'si-queued-wild', filter: 'si/#', topic: 'si/a/b', subscribeProperties: { subscriptionIdentifier: 3 } })
   t.assert.equal(packet.properties?.subscriptionIdentifier, 3)
 })
 
 test('MQTT 5.0 queued message for a subscription without an identifier has none', async (t) => {
   t.plan(1)
-  const packet = await queuedAfterResume(t, 'si-queued-none', 'si/none', 'si/none')
+  const packet = await queuedAfterResume(t, { clientId: 'si-queued-none', filter: 'si/none' })
   t.assert.equal(packet.properties?.subscriptionIdentifier, undefined)
 })
 
@@ -277,14 +277,14 @@ test('MQTT 5.0 queued message shared by two sessions keeps each one\'s Subscript
   t.plan(2)
   const { connect } = await createServerAndConnect(t)
   const sessions = [
-    { clientId: 'si-shared-a', clean: false, properties: { sessionExpiryInterval: 60 } },
-    { clientId: 'si-shared-b', clean: false, properties: { sessionExpiryInterval: 60 } }
+    { clientId: 'si-shared-a', properties: { subscriptionIdentifier: 4 }, expected: 4 },
+    { clientId: 'si-shared-b', properties: undefined, expected: undefined }
   ]
-  const subscribeProperties = [{ subscriptionIdentifier: 4 }, undefined]
-  for (let i = 0; i < sessions.length; i++) {
-    const client = connect(sessions[i])
+  const connectOptions = ({ clientId }) => ({ clientId, clean: false, properties: { sessionExpiryInterval: 60 } })
+  for (const session of sessions) {
+    const client = connect(connectOptions(session))
     await once(client, 'connect')
-    await client.subscribeAsync('si/shared', { qos: 1, properties: subscribeProperties[i] })
+    await client.subscribeAsync('si/shared', { qos: 1, properties: session.properties })
     client.end(true)
     await once(client, 'close')
   }
@@ -295,25 +295,29 @@ test('MQTT 5.0 queued message shared by two sessions keeps each one\'s Subscript
   await pub.publishAsync('si/shared', 'queued', { qos: 1, properties: { contentType: 'text/plain' } })
 
   // resume A first: a stamp written into the shared packet would leak to B
-  const expected = [4, undefined]
-  for (let i = 0; i < sessions.length; i++) {
-    const client = connect(sessions[i])
+  for (const session of sessions) {
+    const client = connect(connectOptions(session))
     const message = once(client, 'message')
     await once(client, 'connect')
     const [, , packet] = await message
-    t.assert.equal(packet.properties?.subscriptionIdentifier, expected[i])
+    t.assert.equal(packet.properties?.subscriptionIdentifier, session.expected)
   }
 })
+
+const siConnectPacket = clientId => ({ cmd: 'connect', protocolVersion: 5, clientId, clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } })
+const siSubscribePacket = (topic, qos, subscriptionIdentifier) =>
+  ({ cmd: 'subscribe', messageId: 1, properties: subscriptionIdentifier === undefined ? undefined : { subscriptionIdentifier }, subscriptions: [{ topic, qos }] })
 
 test('MQTT 5.0 un-acked in-flight message is redelivered with its Subscription Identifier', async (t) => {
   t.plan(3)
   const { port, broker } = await createServerAndConnect(t)
-  const connectPacket = { cmd: 'connect', protocolVersion: 5, clientId: 'si-inflight', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } }
+  const connectPacket = siConnectPacket('si-inflight')
+  const subscribePacket = siSubscribePacket('si/inflight', 1, 5)
 
   const first = rawClient(t, port)
   first.send(connectPacket)
   await first.next()
-  first.send({ cmd: 'subscribe', messageId: 1, properties: { subscriptionIdentifier: 5 }, subscriptions: [{ topic: 'si/inflight', qos: 1 }] })
+  first.send(subscribePacket)
   await first.next()
   broker.publish({ topic: 'si/inflight', payload: Buffer.from('x'), qos: 1 }, () => {})
   const live = await first.next()
@@ -328,6 +332,64 @@ test('MQTT 5.0 un-acked in-flight message is redelivered with its Subscription I
   const redelivered = await second.next()
   t.assert.equal(redelivered.cmd, 'publish')
   t.assert.equal(redelivered.properties?.subscriptionIdentifier, 5, 'redelivery carries the SI')
+})
+
+test('MQTT 5.0 redelivery drops a Subscription Identifier its subscription no longer has', async (t) => {
+  t.plan(2)
+  const { port, broker } = await createServerAndConnect(t)
+  const connectPacket = siConnectPacket('si-stale')
+
+  const first = rawClient(t, port)
+  first.send(connectPacket)
+  await first.next()
+  first.send(siSubscribePacket('si/stale', 1, 6))
+  await first.next()
+  first.raw.destroy()
+  await first.closed
+  await new Promise(resolve => broker.publish({ topic: 'si/stale', payload: Buffer.from('x'), qos: 1 }, resolve))
+
+  // resume: the queued message is stamped with SI 6; resubscribe without an SI and drop it un-acked
+  const second = rawClient(t, port)
+  second.send(connectPacket)
+  await second.next()
+  const stamped = await second.next()
+  t.assert.equal(stamped.properties?.subscriptionIdentifier, 6)
+  second.send(siSubscribePacket('si/stale', 1))
+  await second.next()
+  second.raw.destroy()
+  await second.closed
+
+  const third = rawClient(t, port)
+  third.send(connectPacket)
+  await third.next()
+  const redelivered = await third.next()
+  t.assert.equal(redelivered.properties?.subscriptionIdentifier, undefined)
+})
+
+test('MQTT 5.0 PUBREL is resent on resume to a client with a Subscription Identifier', async (t) => {
+  t.plan(2)
+  const { port, broker } = await createServerAndConnect(t)
+  const connectPacket = siConnectPacket('si-pubrel')
+
+  const first = rawClient(t, port)
+  first.send(connectPacket)
+  await first.next()
+  first.send(siSubscribePacket('si/pubrel', 2, 8))
+  await first.next()
+  broker.publish({ topic: 'si/pubrel', payload: Buffer.from('x'), qos: 2 }, () => {})
+  const publish = await first.next()
+  first.send({ cmd: 'pubrec', messageId: publish.messageId })
+  await first.next()
+  // drop the connection without a PUBCOMP: the stored PUBREL has no topic
+  first.raw.destroy()
+  await first.closed
+
+  const second = rawClient(t, port)
+  second.send(connectPacket)
+  await second.next()
+  const resent = await second.next()
+  t.assert.equal(resent.cmd, 'pubrel')
+  t.assert.equal(resent.messageId, publish.messageId)
 })
 
 test('MQTT 5.0 session is resumed within the expiry window', async (t) => {
