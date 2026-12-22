@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import { createServer } from 'node:net'
 import { once } from 'node:events'
 import mqemitter from 'mqemitter'
+import { retainClearedBrokerId } from '../lib/utils.js'
 import {
   brokerPublish,
   connect,
@@ -42,7 +43,7 @@ test('publishes an hearbeat', async (t) => {
 })
 
 test('publishes birth', async (t) => {
-  t.plan(4)
+  t.plan(5)
 
   const mq = mqemitter()
   const brokerId = 'test-broker'
@@ -71,12 +72,14 @@ test('publishes birth', async (t) => {
     // set a fake counter on a fake broker
     process.nextTick(() => {
       s.broker.clients[clientId].duplicates[fakeBroker] = 42
+      s.broker.clients[clientId].duplicates[retainClearedBrokerId(fakeBroker)] = 42
       mq.emit({ topic: `$SYS/${fakeBroker}/birth`, payload: Buffer.from(fakeBroker) })
     })
 
     mq.on(`$SYS/${fakeBroker}/birth`, (message, cb) => {
       process.nextTick(() => {
         t.assert.equal(!!s.broker.clients[clientId].duplicates[fakeBroker], false, 'client duplicates has been resetted')
+        t.assert.equal(!!s.broker.clients[clientId].duplicates[retainClearedBrokerId(fakeBroker)], false, 'RETAIN=0 copy counter reset too')
         resolve()
         cb()
       })
