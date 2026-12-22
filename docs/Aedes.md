@@ -56,7 +56,7 @@
     - With an `authorizeSubscribe` that rewrites topics, the cap check looks up the topic the client sent while the subscription is stored under the rewritten one, so at the cap re-subscribing a rewritten filter is refused. The cap only holds if rewriting an already rewritten topic leaves it unchanged (`f(f(t)) = f(t)`): a plain prefix such as `'tenant/' + topic` fails this, and a client can then re-send its stored topics to grow past the cap. Make such a rewrite skip topics that already carry the prefix.
     - Regardless of this option, `$SYS/<aedes.id>/new/subscribes` lists only the subscriptions a `SUBSCRIBE` created or changed; see [Event: subscribe](#event-subscribe).
   - `maxClientsIdLength` option to override MQTT 3.1.0 clients Id length limit. __Default__: `23`
-  - `maxTopicLevels` `<number>` maximum number of levels (`/`-separated segments) allowed in a `PUBLISH`/`SUBSCRIBE`/`UNSUBSCRIBE` topic or in a client's Will topic. Topics exceeding this limit are rejected instead of being routed, which prevents a remote Denial of Service: the underlying router (`qlobber`, via `mqemitter` and the persistence trie) throws a synchronous `too many words` error past its own `max_words` limit, which would otherwise crash the broker process. The value is clamped to `1`–`100`: `100` is a hard ceiling because the bundled `mqemitter` and `aedes-persistence` build `qlobber` with its default `max_words` of `100` and aedes cannot raise it, so a higher value could not be honored safely. __Default__: `100`
+  - `maxTopicLevels` `<number>` maximum number of levels (`/`-separated segments) allowed in a `PUBLISH`/`SUBSCRIBE`/`UNSUBSCRIBE` topic or in a client's Will topic. Topics exceeding this limit are rejected instead of being routed (a `CONNECT` whose Will topic exceeds it, is empty or contains `+`/`#` is closed without a `CONNACK`, per MQTT-3.1.4-1, or with reason code `0x90` for MQTT 5.0), which prevents a remote Denial of Service: the underlying router (`qlobber`, via `mqemitter` and the persistence trie) throws a synchronous `too many words` error past its own `max_words` limit, which would otherwise crash the broker process. The value is clamped to `1`–`100`: `100` is a hard ceiling because the bundled `mqemitter` and `aedes-persistence` build `qlobber` with its default `max_words` of `100` and aedes cannot raise it, so a higher value could not be honored safely. __Default__: `100`
   - `heartbeatInterval` `<number>` an interval in millisconds at which server beats its health signal in `$SYS/<aedes.id>/heartbeat` topic. __Default__: `60000`
   - `id` `<string>` aedes broker unique identifier. __Default__: `uuidv4()`
   - `connectTimeout` `<number>` maximum waiting time in milliseconds waiting for a [`CONNECT`][CONNECT] packet. __Default__: `30000`
@@ -424,7 +424,7 @@ Invoked when
 1. publish LWT to all online clients
 2. incoming client publish
 
-`client` is `null` when aedes publishes obsolete LWT without connected clients
+`client` is `null` when aedes publishes obsolete LWT without connected clients. For an obsolete LWT any `error` passed to `callback` (or thrown synchronously) counts as a denial: the LWT is discarded silently, without being published, retried or reported.
 
 If invoked `callback` with no errors, server authorizes the packet otherwise emits `clientError` with `error`. If an `error` occurs the client connection will be closed, but no error is returned to the client (MQTT-3.3.5-2)
 

@@ -396,19 +396,23 @@ test('topicLevelCount counts levels like qlobber splits them', (t) => {
 })
 
 test('publish to a topic with too many levels raises an error', async (t) => {
-  t.plan(3)
+  t.plan(4)
 
-  const s = await createAndConnect(t)
+  // persistent: closing a clean client would wipe what it stored
+  const s = await createAndConnect(t, { connect: { clean: false } })
   s.inStream.write({
     cmd: 'publish',
     topic: tooManyLevels,
-    payload: 'world'
+    payload: 'world',
+    qos: 2,
+    messageId: 42
   })
 
   const [client, err] = await once(s.broker, 'clientError')
   t.assert.ok(client, 'client is defined')
   t.assert.equal(err.message, 'topic has too many levels', 'raise an error')
   await checkNoPacket(t, s)
+  await t.assert.rejects(s.broker.persistence.incomingGetPacket(client, { messageId: 42 }), 'nothing is stored')
 })
 
 test('subscribe to a topic with too many levels raises an error', async (t) => {
@@ -445,16 +449,9 @@ test('broker.unsubscribe with too many levels errors instead of crashing', async
 test('a Will with too many levels does not crash the broker', async (t) => {
   t.plan(1)
 
-  const s = await createAndConnect(t, {
-    connect: {
-      will: {
-        topic: tooManyLevels,
-        payload: Buffer.from('bye'),
-        qos: 0,
-        retain: false
-      }
-    }
-  })
+  const s = await createAndConnect(t)
+  // set here because a CONNECT carrying it is rejected; the publish path must cope too
+  s.client.will = { topic: tooManyLevels, payload: Buffer.from('bye'), qos: 0, retain: false }
   // ungraceful disconnect triggers the Will publish
   s.conn.destroy()
   await delay(100)

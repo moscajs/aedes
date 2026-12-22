@@ -345,6 +345,36 @@ test('MQTT 5.0 will delay interval defers the will, then publishes it', async (t
   t.assert.equal(delivered, 'delayed-bye', 'will published after delay')
 })
 
+test('MQTT 5.0 a published will does not carry its will delay interval', async (t) => {
+  t.plan(2)
+  const { broker, connect } = await createServerAndConnect(t)
+
+  const watcher = connect({ clientId: 'willprops-watch' })
+  await once(watcher, 'connect')
+  await watcher.subscribeAsync('willprops/topic')
+
+  const willClient = connect({
+    clientId: 'willprops-client',
+    reconnectPeriod: 0,
+    will: {
+      topic: 'willprops/topic',
+      payload: 'bye',
+      qos: 0,
+      retain: true,
+      // no session expiry, so the will is published at once
+      properties: { willDelayInterval: 60, contentType: 'text/plain' }
+    }
+  })
+  await once(willClient, 'connect')
+  const received = once(watcher, 'message', { signal: AbortSignal.timeout(2000) })
+  willClient.stream.destroy()
+
+  const [, , packet] = await received
+  t.assert.deepEqual({ ...packet.properties }, { contentType: 'text/plain' }, 'delivered without it')
+  const [retained] = await Array.fromAsync(broker.persistence.createRetainedStream('willprops/topic'))
+  t.assert.deepEqual({ ...retained.properties }, { contentType: 'text/plain' }, 'retained without it')
+})
+
 test('MQTT 5.0 will delay is cancelled when the client reconnects', async (t) => {
   t.plan(2)
   const { broker, connect } = await createServerAndConnect(t)
@@ -1898,6 +1928,20 @@ test('MQTT 5.0 a violation after a server DISCONNECT closes without a second rep
   t.assert.equal(errors, 0, 'no clientError for a client already sent DISCONNECT')
   t.assert.equal(client.disconnectReasonCode, null, 'reason code not overwritten')
   t.assert.ok(client._rejecting, 'reading stopped')
+})
+
+test('MQTT 5.0 CONNECT with an invalid will topic is rejected with 0x90 [MQTT-4.7.1-1]', async (t) => {
+  t.plan(4)
+  const { broker, port } = await createServerAndConnect(t)
+  const connectionError = once(broker, 'connectionError')
+  const c = rawClient(t, port)
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'bad-will', keepalive: 0, will: { topic: 'a/#', payload: Buffer.from('x'), qos: 0, retain: false } })
+  const connack = await c.next()
+  t.assert.equal(connack.cmd, 'connack')
+  t.assert.equal(connack.reasonCode, 0x90)
+  await c.closed
+  t.assert.equal((await connectionError)[1].message, '# is not allowed in will')
+  t.assert.equal(await broker.persistence.getWill({ id: 'bad-will' }), undefined)
 })
 
 test('MQTT 5.0 Retain Handling 2 does not send retained on subscribe', async (t) => {

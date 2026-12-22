@@ -97,6 +97,20 @@ filter stayed and kept queuing offline messages.
   subscribe again to get the original filter back.
 - A change of only `qos` on restore is not written to persistence.
 
+### Will messages (GHSA-mmg5-33wx-2rf9)
+
+- A `CONNECT` whose Will topic is empty, contains `+` or `#`, or has more than
+  `maxTopicLevels` levels is now rejected with a `connectionError`. An MQTT 5.0
+  client gets a `CONNACK` with reason code `0x90`; older clients get none.
+  Such a client used to connect.
+- A will left by a dead broker is tried once and then removed. If publishing
+  fails, the broker emits `error`, with the will's `clientId`, `brokerId` and
+  `topic` on the error, and does not try again. If `authorizePublish`
+  denies it or fails, or its topic is invalid, it is dropped with no event.
+- A published will no longer carries `willDelayInterval`, which is not allowed
+  in a `PUBLISH`. `authorizePublish` still sees it. A retained will stored by an
+  older version keeps it until the retained message is replaced or cleared.
+
 ## Upgrading to 1.3.0
 
 Version 1.3.0 fixes three security advisories. No API is removed; the notes
