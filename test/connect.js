@@ -5,6 +5,7 @@ import {
   createAndConnect,
   delay,
   nextPacket,
+  nextPacketWithTimeOut,
   rawWrite,
   setup,
   withTimeout
@@ -762,20 +763,20 @@ test('packets split into several buffered chunks are all parsed', async (t) => {
   const s = setup(broker)
   // CONNECT (v4, clean, clientId 'split') then PINGREQ, one byte per write so
   // every chunk is queued before the first 'readable' event fires
-  for (const byte of Buffer.from('10 11 00 04 4D 51 54 54 04 02 00 00 00 05 73 70 6C 69 74 C0 00'.replace(/ /g, ''), 'hex')) {
-    s.conn.write(Buffer.of(byte))
+  for (const byte of '10 11 00 04 4D 51 54 54 04 02 00 00 00 05 73 70 6C 69 74 C0 00'.split(' ')) {
+    rawWrite(s, byte)
   }
 
-  const connack = await withTimeout(nextPacket(s), 1000, null)
+  const connack = await nextPacketWithTimeOut(s, 1000)
   t.assert.ok(connack, 'timed out waiting for CONNACK')
   t.assert.equal(connack.returnCode, 0, 'connection accepted')
-  const pingresp = await withTimeout(nextPacket(s), 1000, null)
+  const pingresp = await nextPacketWithTimeOut(s, 1000)
   t.assert.ok(pingresp, 'timed out waiting for PINGRESP')
   t.assert.equal(pingresp.cmd, 'pingresp', 'PINGREQ in a later chunk handled')
 })
 
-test('a handler calling done() synchronously does not re-enter the parser', async (t) => {
-  t.plan(2)
+test('PINGREQs buffered behind a rejecting v5 PUBREC are all answered', async (t) => {
+  t.plan(4)
 
   const broker = await Aedes.createBroker()
   t.after(() => broker.close())
@@ -792,8 +793,9 @@ test('a handler calling done() synchronously does not re-enter the parser', asyn
   rawWrite(s, 'C0 00')
 
   for (let i = 1; i <= 2; i++) {
-    const packet = await withTimeout(nextPacket(s), 1000, null)
-    t.assert.equal(packet?.cmd, 'pingresp', `PINGRESP ${i} received`)
+    const packet = await nextPacketWithTimeOut(s, 1000)
+    t.assert.ok(packet, `timed out waiting for PINGRESP ${i}`)
+    t.assert.equal(packet.cmd, 'pingresp', `PINGRESP ${i} received`)
   }
 })
 
