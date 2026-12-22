@@ -750,6 +750,35 @@ test('QoS 2: a publish that fails before delivery is rolled back', async (t) => 
   t.assert.equal(delivered, 1, 'the retransmit is delivered, not swallowed as a duplicate')
 })
 
+test('QoS 2: a failed offline enqueue is rolled back', async (t) => {
+  t.plan(3)
+
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  let delivered = 0
+  broker.on('publish', (packet, client) => {
+    if (client && packet.topic === 'hello') delivered++
+  })
+
+  const s = setup(broker)
+  await connect(s, { connect: { clientId: 'pub', clean: false } })
+  const persistence = broker.persistence
+  const original = persistence.outgoingEnqueueCombi.bind(persistence)
+  persistence.outgoingEnqueueCombi = () => {
+    persistence.outgoingEnqueueCombi = original
+    return Promise.reject(new Error('injected'))
+  }
+  s.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, messageId: 1 })
+  const [, err] = await once(broker, 'clientError')
+  t.assert.equal(err.message, 'injected')
+
+  const s2 = setup(broker)
+  await connect(s2, { connect: { clientId: 'pub', clean: false } })
+  s2.inStream.write({ cmd: 'publish', topic: 'hello', payload: 'world', qos: 2, dup: true, messageId: 1 })
+  t.assert.equal((await nextPacket(s2)).cmd, 'pubrec')
+  t.assert.equal(delivered, 1, 'the retransmit is delivered')
+})
+
 test('QoS 2: a publish that fails after delivery keeps its record', async (t) => {
   t.plan(3)
 
@@ -1038,7 +1067,6 @@ test('QoS 2 inbound: duplicate PUBRELs racing in one chunk both get PUBCOMP', as
   t.assert.equal(client._inboundInflight.size, 0)
 })
 
-// accepted: a rejected re-check reads as not-found, so PUBCOMP is sent
 test('QoS 2 inbound: PUBCOMP when both the delete and the re-check reject', async (t) => {
   t.plan(2)
 

@@ -293,10 +293,10 @@ export class Aedes extends EventEmitter {
     }
     const publishFuncs = p.qos > 0 ? publishFuncsQoS : publishFuncsSimple
     if (p.qos > 0 && done) {
-      // QoS 2 rolls back only failures that happened before delivery
+      // QoS 2 rolls back only failures before mq.emit; offline enqueue counts as before
       const callerDone = done
       done = function (err) {
-        callerDone.call(this, err && this.delivering ? markAfterDelivery(err) : err)
+        callerDone.call(this, err && this.deliveryStarted ? markAfterDelivery(err) : err)
       }
     }
 
@@ -557,7 +557,7 @@ function storeRetained (packet, done) {
 }
 
 function emitPacket (packet, done) {
-  this.delivering = true
+  this.deliveryStarted = true
   if (this.client) packet.clientId = this.client.id
   this.broker.mq.emit(packet, done)
 }
@@ -675,6 +675,6 @@ class PublishState {
     this.broker = broker
     this.client = client
     this.packet = packet
-    this.delivering = false
+    this.deliveryStarted = false
   }
 }
