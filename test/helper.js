@@ -395,19 +395,22 @@ export function rawWrite (s, rawPacket) {
 }
 
 /**
- * Holds every broker.unsubscribe callback until release(), so a client whose
- * close() starts now stays closed but not yet finished (still registered).
- * Call restore() once that close has started.
+ * Drops broker-side `client` (it must hold a subscription) and holds its close
+ * before finish() runs, so a same-id client can register meanwhile.
  * @param {Object} broker - The Aedes broker
- * @returns {Object} { release, restore }
+ * @param {Object} client - The broker-side client to drop
+ * @returns {Function} release - lets the held close finish
  */
-export function holdUnsubscribe (broker) {
+export async function dropAndHoldClose (broker, client) {
   let release
   const gate = new Promise(resolve => { release = resolve })
   const unsubscribe = broker.unsubscribe
   broker.unsubscribe = (topic, func, done) =>
     unsubscribe.call(broker, topic, func, (...args) => gate.then(() => done(...args)))
-  return { release, restore: () => { broker.unsubscribe = unsubscribe } }
+  client.conn.destroy()
+  while (!client.closed) await delay(1)
+  broker.unsubscribe = unsubscribe
+  return release
 }
 /**
  * sleep

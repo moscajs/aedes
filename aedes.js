@@ -346,6 +346,7 @@ export class Aedes extends EventEmitter {
   unregisterClient (client) {
     // runs once per registered client, so connectedClients stays balanced
     if (!client._registered) return
+    client._registered = false
     this.deleteClient(client)
     this.emit('clientDisconnect', client)
     this.publish({
@@ -355,7 +356,6 @@ export class Aedes extends EventEmitter {
   }
 
   deleteClient (client) {
-    client._registered = false
     this.connectedClients--
     // a newer connection with the same id may already hold the slot
     if (this.clients[client.id] === client) {
@@ -507,14 +507,16 @@ export class Aedes extends EventEmitter {
     this._clearIdTimer(this.delayedWills, clientId)
   }
 
-  // Authorize and publish a client's will, then remove it from persistence.
-  publishWill (client, will) {
+  // Authorize and publish a client's will, then remove it from persistence
+  // unless keepStored (a newer same-id connection owns the stored will).
+  publishWill (client, will, { keepStored = false } = {}) {
     const that = this
     this.authorizePublish(client, will, function (err) {
       if (err) { return cleanup() }
       that.publish(will, client, cleanup)
     })
     function cleanup () {
+      if (keepStored) return
       that.persistence.delWill({ id: client.id, brokerId: that.id })
         .then(noop, (err) => that.emit('error', err))
     }
