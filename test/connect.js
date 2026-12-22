@@ -2,20 +2,27 @@ import { test } from 'node:test'
 import { once } from 'node:events'
 import {
   checkNoPacket,
+  connect,
   createAndConnect,
   delay,
+  dropAndHoldClose,
   nextPacket,
+  nextPacketWithTimeOut,
   rawWrite,
   setup,
+  subscribe,
   withTimeout
 } from './helper.js'
 import http from 'node:http'
 import { createServer } from 'node:net'
+import { Readable } from 'node:stream'
 import { WebSocketServer, createWebSocketStream } from 'ws'
 import mqtt from 'mqtt'
+import { generate } from 'mqtt-packet'
 import { Aedes } from '../aedes.js'
 import handleConnect from '../lib/handlers/connect.js'
 import handle from '../lib/handlers/index.js'
+import write from '../lib/write.js'
 
 for (const ele of [{ ver: 3, id: 'MQIsdp' }, { ver: 4, id: 'MQTT' }]) {
   test('connect and connack (minimal)', async (t) => {
@@ -538,6 +545,577 @@ test('reject second CONNECT Packet sent while first CONNECT still in preConnect 
     msg(s, 200, packet2)])
 })
 
+const subscriberConnect = { clientId: 'subscriber' }
+
+// [MQTT-3.1.0-1]
+for (const hook of ['preConnect', 'authenticate']) {
+  test(`packets sent during ${hook} run only after the CONNACK (GHSA-7fg2-vgwf-q8pw)`, async (t) => {
+    t.plan(7)
+
+    const held = Promise.withResolvers()
+    const broker = await Aedes.createBroker({
+      [hook]: (client, ...args) => {
+        const done = args.at(-1)
+        const clientId = hook === 'preConnect' ? args[0].clientId : client.id
+        if (clientId === 'subscriber') return done(null, true)
+        held.promise.then(() => done(null, true))
+      }
+    })
+    t.after(() => broker.close())
+
+    const subscriber = setup(broker)
+    await connect(subscriber, { connect: subscriberConnect })
+    await subscribe(t, subscriber, 't/x', 0)
+
+    const client = setup(broker)
+    let ranEarly = false
+    broker.on('publish', (packet, from) => { ranEarly ||= from === client.client && !from.connackSent })
+    broker.on('subscribe', (subs, from) => { ranEarly ||= from === client.client && !from.connackSent })
+
+    await connect(client, { connect: { clientId: 'early' }, noWait: true })
+    // separate writes, so each packet is its own read batch
+    await delay(10)
+    client.inStream.write({ cmd: 'publish', topic: 't/x', payload: Buffer.from('early'), qos: 0 })
+    await delay(10)
+    client.inStream.write({ cmd: 'subscribe', messageId: 7, subscriptions: [{ topic: 't/y', qos: 0 }] })
+    await delay(30)
+    t.assert.equal(ranEarly, false, 'nothing runs before the CONNACK')
+
+    held.resolve()
+    t.assert.equal((await nextPacket(client)).cmd, 'connack', 'the first packet sent is the CONNACK')
+    t.assert.equal((await nextPacket(client)).cmd, 'suback', 'the held SUBSCRIBE runs after the CONNACK')
+    t.assert.equal((await nextPacket(subscriber)).payload.toString(), 'early', 'the held PUBLISH runs after the CONNACK')
+  })
+}
+
+// MQTT 4.6: held packets keep the order they were sent in
+test('packets held across preConnect and authenticate run in arrival order', async (t) => {
+  t.plan(4)
+
+  const preConnect = Promise.withResolvers()
+  const authenticate = Promise.withResolvers()
+  const broker = await Aedes.createBroker({
+    preConnect: (client, packet, done) => {
+      if (packet.clientId === 'subscriber') return done(null, true)
+      preConnect.promise.then(() => done(null, true))
+    },
+    authenticate: (client, username, password, done) => {
+      if (client.id === 'subscriber') return done(null, true)
+      authenticate.promise.then(() => done(null, true))
+    }
+  })
+  t.after(() => broker.close())
+
+  const subscriber = setup(broker)
+  await connect(subscriber, { connect: subscriberConnect })
+  await subscribe(t, subscriber, 't/x', 0)
+
+  const client = setup(broker)
+  await connect(client, { connect: { clientId: 'ordered' }, noWait: true })
+  await delay(10)
+  client.inStream.write({ cmd: 'publish', topic: 't/x', payload: Buffer.from('A'), qos: 0 })
+  await delay(10)
+  preConnect.resolve()
+  await delay(10)
+  client.inStream.write({ cmd: 'publish', topic: 't/x', payload: Buffer.from('B'), qos: 0 })
+  await delay(10)
+  authenticate.resolve()
+
+  const received = [await nextPacket(subscriber), await nextPacket(subscriber)]
+  t.assert.deepEqual(received.map(p => p.payload.toString()), ['A', 'B'])
+})
+
+test('packets sent behind a rejected CONNECT never run (GHSA-7fg2-vgwf-q8pw)', async (t) => {
+  t.plan(6)
+
+  const held = Promise.withResolvers()
+  const broker = await Aedes.createBroker({
+    authenticate: (client, username, password, done) => {
+      if (client.id === 'subscriber') return done(null, true)
+      const error = new Error('not authorized')
+      error.returnCode = 5
+      held.promise.then(() => done(error, false))
+    }
+  })
+  t.after(() => broker.close())
+
+  const subscriber = setup(broker)
+  await connect(subscriber, { connect: subscriberConnect })
+  await subscribe(t, subscriber, 't/x', 0)
+
+  broker.on('subscribe', (subscriptions, client) => {
+    if (client.id === 'rejected') t.assert.fail('a SUBSCRIBE behind a rejected CONNECT must not run')
+  })
+
+  const client = setup(broker)
+  await connect(client, { connect: { clientId: 'rejected' }, noWait: true })
+  await delay(10)
+  client.inStream.write({ cmd: 'publish', topic: 't/x', payload: Buffer.from('rejected'), qos: 0 })
+  client.inStream.write({ cmd: 'subscribe', messageId: 7, subscriptions: [{ topic: 't/y', qos: 0 }] })
+  await delay(10)
+  held.resolve()
+
+  const connack = await nextPacket(client)
+  t.assert.equal(connack.cmd, 'connack')
+  t.assert.equal(connack.returnCode, 5, 'the CONNECT is rejected')
+  await checkNoPacket(t, subscriber, 30)
+})
+
+test('a held packet that closes the client stops the packets held behind it', async (t) => {
+  t.plan(4)
+
+  const held = Promise.withResolvers()
+  const broker = await Aedes.createBroker({
+    preConnect: (client, packet, done) => {
+      if (packet.clientId === 'subscriber') return done(null, true)
+      held.promise.then(() => done(null, true))
+    }
+  })
+  t.after(() => broker.close())
+
+  const subscriber = setup(broker)
+  await connect(subscriber, { connect: subscriberConnect })
+  await subscribe(t, subscriber, 'after/close', 0)
+
+  const client = setup(broker)
+  // a stored subscription makes close() finish asynchronously
+  await broker.persistence.addSubscriptions({ id: 'closing' }, [{ topic: 'stored', qos: 1 }])
+  broker.on('clientReady', c => t.assert.notEqual(c.id, 'closing', 'a closed client is never ready'))
+  await connect(client, { connect: { clientId: 'closing', clean: false }, noWait: true })
+  await delay(10)
+  // a wildcard in a PUBLISH topic is a protocol error that closes the client
+  client.inStream.write({ cmd: 'publish', topic: 'a/#', payload: Buffer.from('bad'), qos: 0 })
+  await delay(10)
+  client.inStream.write({ cmd: 'publish', topic: 'after/close', payload: Buffer.from('late'), qos: 0 })
+  await delay(10)
+  held.resolve()
+
+  await checkNoPacket(t, subscriber, 50)
+})
+
+test('a hook that closes the client stops the held packets behind the current one', async (t) => {
+  t.plan(1)
+  const gate = Promise.withResolvers()
+  const topics = []
+  const broker = await Aedes.createBroker({
+    preConnect: (client, packet, done) => { gate.promise.then(() => done(null, true)) },
+    authorizePublish: (client, packet) => {
+      topics.push(packet.topic)
+      client.close()
+    }
+  })
+  t.after(() => broker.close())
+  // makes close() leave the socket open until the unsubscribe ends
+  await broker.persistence.addSubscriptions({ id: 'closing' }, [{ topic: 'stored', qos: 1 }])
+
+  const s = setup(broker)
+  await connect(s, { connect: { clientId: 'closing', clean: false }, noWait: true })
+  for (const topic of ['first', 'second']) s.inStream.write({ cmd: 'publish', topic, payload: 'x', qos: 0 })
+  const closed = once(s.client.conn, 'close')
+  await delay(10)
+  gate.resolve()
+  await closed
+  t.assert.deepEqual(topics, ['first'])
+})
+
+test('nothing is written to a client after its rejection CONNACK', async (t) => {
+  t.plan(2)
+  const broker = await Aedes.createBroker({
+    authenticate: (client, username, password, done) => {
+      client.subscribe({ topic: 'x', qos: 0 }, () => done(null, false))
+    }
+  })
+  t.after(() => broker.close())
+  const s = setup(broker)
+  const written = []
+  const conn = s.client.conn
+  const connWrite = conn.write.bind(conn)
+  conn.write = (chunk, ...args) => {
+    written.push(Buffer.from(chunk))
+    return connWrite(chunk, ...args)
+  }
+  broker.on('connackSent', () => broker.publish({ topic: 'x', payload: Buffer.from('leak'), qos: 0 }))
+  const closed = once(conn, 'close')
+  await connect(s, { noWait: true })
+  await closed
+  await delay(10)
+  t.assert.equal(Buffer.concat(written)[0], 0x20, 'the CONNACK is written')
+  t.assert.equal(Buffer.concat(written).includes('leak'), false)
+})
+
+test('packets behind a held DISCONNECT do not run [MQTT-3.14.4-2]', async (t) => {
+  t.plan(1)
+  const gate = Promise.withResolvers()
+  const broker = await Aedes.createBroker({ preConnect: (client, packet, done) => { gate.promise.then(() => done(null, true)) } })
+  t.after(() => broker.close())
+  broker.on('publish', (packet, client) => { if (client) t.assert.fail('the PUBLISH must not be routed') })
+
+  const s = setup(broker)
+  await connect(s, { noWait: true })
+  s.inStream.write({ cmd: 'disconnect' })
+  s.inStream.write({ cmd: 'publish', topic: 'late', payload: 'x', qos: 0 })
+  const closed = once(broker, 'clientDisconnect')
+  gate.resolve()
+  await closed
+  await delay(10)
+  t.assert.ok(s.client.closed)
+})
+
+test('preConnect rejecting without an error closes the client and drops what it held', async (t) => {
+  t.plan(2)
+  const broker = await Aedes.createBroker({
+    preConnect: (client, packet, done) => {
+      client.publish({ topic: 'hello', payload: Buffer.from('x'), qos: 0 }, () => t.assert.ok(true, 'the held publish completes'))
+      setTimeout(done, 10, null, false)
+    }
+  })
+  t.after(() => broker.close())
+  const s = setup(broker)
+  const closed = once(s.client.conn, 'close')
+  await connect(s, { noWait: true })
+  await withTimeout(closed, 1000)
+  await delay(10)
+  t.assert.ok(s.client.closed)
+})
+
+test('closing the broker during authenticate closes the client and completes held writes', async (t) => {
+  t.plan(2)
+  const gate = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const broker = await Aedes.createBroker({
+    authenticate: (client, username, password, done) => {
+      client.publish({ topic: 'hello', payload: Buffer.from('x'), qos: 0 }, () => t.assert.ok(true, 'the held publish completes'))
+      gate.promise.then(() => done(null, true))
+      started.resolve()
+    }
+  })
+  const s = setup(broker)
+  await connect(s, { noWait: true })
+  await started.promise
+  await new Promise(resolve => broker.close(resolve))
+  gate.resolve()
+  await delay(20)
+  t.assert.ok(s.client.closed)
+})
+
+test('a write made while a client closes before its CONNACK completes', async (t) => {
+  t.plan(2)
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  const s = setup(broker)
+  Object.assign(s.client, { connecting: true, closed: true })
+  const err = await withTimeout(new Promise(resolve => {
+    write(s.client, { cmd: 'publish', topic: 'hello', payload: 'x', qos: 0 }, resolve)
+  }), 1000, null)
+  t.assert.equal(err?.message, 'connection closed')
+  t.assert.equal(s.client._heldWrites.length, 0)
+  s.client.closed = false
+  await new Promise(resolve => s.client.close(resolve))
+})
+
+for (const extra of [0, 1]) {
+  test(`queueLimit bounds packets held before the CONNACK [${extra ? 'over' : 'at'} the limit]`, async (t) => {
+    t.plan(2)
+    const LIMIT = 5
+    const gate = Promise.withResolvers()
+    const broker = await Aedes.createBroker({
+      queueLimit: LIMIT,
+      authenticate: (client, username, password, done) => { gate.promise.then(() => done(null, true)) }
+    })
+    t.after(() => broker.close())
+    let routed = 0
+    broker.on('publish', (packet, client) => { if (client) routed++ })
+    const s = setup(broker)
+    const packets = [{ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clean: true, clientId: 'a', keepalive: 0 }]
+    for (let i = 0; i < LIMIT + extra; i++) packets.push({ cmd: 'publish', topic: 'x', payload: 'x', qos: 0 })
+    const errors = []
+    for (const event of ['connectionError', 'clientError']) broker.on(event, (c, err) => errors.push(err.message))
+    s.conn.write(Buffer.concat(packets.map(p => generate(p)))) // one read
+    await delay(10)
+    gate.resolve()
+    await delay(30)
+    t.assert.equal(errors.includes('Client queue limit reached'), extra === 1)
+    t.assert.equal(routed, extra ? 0 : LIMIT)
+  })
+}
+
+test('queueLimit does not apply to packets read after the CONNACK', async (t) => {
+  t.plan(2)
+  const gate = Promise.withResolvers()
+  const broker = await Aedes.createBroker({
+    queueLimit: 5,
+    authenticate: (client, username, password, done) => { gate.promise.then(() => done(null, true)) }
+  })
+  t.after(() => broker.close())
+  let routed = 0
+  broker.on('publish', (packet, client) => { if (client) routed++ })
+  broker.on('clientError', (client, err) => t.assert.fail(err))
+  const s = setup(broker)
+  const publish = generate({ cmd: 'publish', topic: 'x', payload: 'x', qos: 0 })
+  s.conn.write(Buffer.concat([
+    generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clean: true, clientId: 'a', keepalive: 0 }),
+    publish
+  ]))
+  await delay(10)
+  s.conn.write(Buffer.concat(Array(50).fill(publish)))
+  await delay(10)
+  gate.resolve()
+  await delay(50)
+  t.assert.equal(routed, 51)
+  t.assert.equal(s.client.connected, true)
+})
+
+test('writes held for a rejected CONNECT are failed, not sent', async (t) => {
+  t.plan(3)
+
+  let calls = 0
+  const called = Promise.withResolvers()
+  const broker = await Aedes.createBroker({
+    authenticate: (client, username, password, done) => {
+      client.publish({ topic: 'hello', payload: Buffer.from('x'), qos: 0 }, () => {
+        calls++
+        called.resolve()
+      })
+      const error = new Error('not authorized')
+      error.returnCode = 5
+      setTimeout(done, 20, error, false)
+    }
+  })
+  t.after(() => broker.close())
+
+  const s = setup(broker)
+  // the socket is destroyed on rejection, so watch what the broker writes to it
+  const written = []
+  const conn = s.client.conn
+  const connWrite = conn.write.bind(conn)
+  conn.write = (chunk, ...args) => {
+    written.push(Buffer.from(chunk))
+    return connWrite(chunk, ...args)
+  }
+
+  const connack = await connect(s, { connect: { clientId: 'rejected' }, verifyReturnedOk: false })
+  t.assert.equal(connack.returnCode, 5, 'the CONNECT is rejected')
+  await withTimeout(called.promise, 1000)
+  t.assert.equal(Buffer.concat(written).length, 4, 'only the 4-byte CONNACK is written')
+  t.assert.equal(calls, 1, 'the held publish callback runs once')
+})
+
+test('packets held during the handshake run before the offline backlog is sent', async (t) => {
+  t.plan(2)
+
+  const held = Promise.withResolvers()
+  let holdNext = false
+  const broker = await Aedes.createBroker({
+    preConnect: (client, packet, done) => {
+      if (!holdNext) return done(null, true)
+      held.promise.then(() => done(null, true))
+    }
+  })
+  t.after(() => broker.close())
+
+  // a persistent session with QoS 1 messages queued while it was offline
+  const first = setup(broker)
+  await connect(first, { connect: { clientId: 'backlog', clean: false } })
+  first.inStream.write({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'backlog', qos: 1 }] })
+  await nextPacket(first)
+  first.conn.destroy()
+  await delay(10)
+  for (let i = 0; i < 5; i++) {
+    await new Promise(resolve => broker.publish({ topic: 'backlog', payload: Buffer.from(`${i}`), qos: 1 }, resolve))
+  }
+
+  holdNext = true
+  const s = setup(broker)
+  await connect(s, { connect: { clientId: 'backlog', clean: false }, noWait: true })
+  await delay(10)
+  s.inStream.write({ cmd: 'pingreq' })
+  await delay(10)
+  held.resolve()
+
+  t.assert.equal((await nextPacket(s)).cmd, 'connack')
+  t.assert.equal((await nextPacket(s)).cmd, 'pingresp', 'the held PINGREQ is answered before the backlog')
+})
+
+test('a held DISCONNECT ends a session with queued messages without an error', async (t) => {
+  t.plan(2)
+  const gate = Promise.withResolvers()
+  const broker = await Aedes.createBroker({ preConnect: (client, packet, done) => { gate.promise.then(() => done(null, true)) } })
+  t.after(() => broker.close())
+  const session = { clientId: 'backlog', clean: false }
+  await broker.persistence.addSubscriptions({ id: session.clientId }, [{ topic: 'backlog', qos: 1 }])
+  for (const payload of ['0', '1', '2']) {
+    await new Promise(resolve => broker.publish({ topic: 'backlog', payload, qos: 1 }, resolve))
+  }
+
+  const errors = []
+  broker.on('clientError', (client, err) => errors.push(err.message))
+  const s = setup(broker)
+  const closed = once(broker, 'clientDisconnect')
+  await connect(s, { connect: session, noWait: true })
+  s.inStream.write({ cmd: 'disconnect' })
+  await delay(10)
+  gate.resolve()
+  await closed
+  await delay(20)
+  t.assert.deepEqual(errors, [])
+
+  const next = setup(broker)
+  await connect(next, { connect: session })
+  t.assert.equal((await nextPacketWithTimeOut(next, 200))?.payload.toString(), '0', 'the messages stay queued')
+})
+
+test('a failed read of the queued messages is reported', async (t) => {
+  t.plan(1)
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  broker.persistence.outgoingStream = () => new Readable({ read () { this.destroy(new Error('store down')) } })
+  const failed = withTimeout(once(broker, 'clientError'), 500, [])
+  await connect(setup(broker), { connect: { clientId: 'backlog', clean: false } })
+  t.assert.equal((await failed)[1]?.message, 'store down')
+})
+
+test('packets sent after the held ones have run are processed', async (t) => {
+  t.plan(3)
+  const gate = Promise.withResolvers()
+  const broker = await Aedes.createBroker({ preConnect: (client, packet, done) => { gate.promise.then(() => done(null, true)) } })
+  t.after(() => broker.close())
+  const s = setup(broker)
+  const ready = once(broker, 'clientReady')
+  await connect(s, { noWait: true })
+  s.inStream.write({ cmd: 'pingreq' })
+  await delay(10)
+  gate.resolve()
+  await ready
+  t.assert.equal((await nextPacket(s)).cmd, 'connack')
+  t.assert.equal((await nextPacket(s)).cmd, 'pingresp')
+  s.inStream.write({ cmd: 'pingreq' })
+  t.assert.equal((await nextPacketWithTimeOut(s, 200))?.cmd, 'pingresp')
+})
+
+for (const [when, publishFrom] of [
+  ['before', (publish, done) => { publish(); setTimeout(done, 20, null, true) }],
+  ['right after', (publish, done) => { done(null, true); publish() }]
+]) {
+  for (const qos of [1, 2]) {
+    test(`a QoS ${qos} publish made ${when} preConnect calls back completes for a persistent client`, async (t) => {
+      t.plan(qos + 1)
+      const broker = await Aedes.createBroker({
+        preConnect: (client, packet, done) =>
+          publishFrom(() => client.publish({ topic: 'hello', payload: Buffer.from('x'), qos }, () => {}), done)
+      })
+      t.after(() => broker.close())
+      broker.on('clientError', (client, err) => t.assert.fail(err))
+      const s = setup(broker)
+      await connect(s, { connect: { clientId: 'hook', clean: false } })
+      const packet = await nextPacketWithTimeOut(s, 200)
+      t.assert.equal(packet?.qos, qos)
+      const acked = withTimeout(once(broker, 'ack'), 500, null)
+      if (qos === 2) {
+        s.inStream.write({ cmd: 'pubrec', messageId: packet.messageId })
+        t.assert.equal((await nextPacketWithTimeOut(s, 200))?.cmd, 'pubrel')
+      }
+      s.inStream.write({ cmd: qos === 2 ? 'pubcomp' : 'puback', messageId: packet.messageId })
+      t.assert.ok(await acked)
+    })
+  }
+}
+
+test('a persistent client completes the QoS 2 flow of a retained message', async (t) => {
+  t.plan(4)
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  broker.on('clientError', (client, err) => t.assert.fail(err))
+  await new Promise(resolve => broker.publish({ topic: 'state', payload: 'x', qos: 2, retain: true }, resolve))
+  const s = setup(broker)
+  await connect(s, { connect: { clientId: 'persistent', clean: false } })
+  await subscribe(t, s, 'state', 2)
+  const { messageId } = await nextPacket(s)
+  s.inStream.write({ cmd: 'pubrec', messageId })
+  t.assert.equal((await nextPacketWithTimeOut(s, 200))?.cmd, 'pubrel')
+})
+
+test('a packet identifier sent unstored is stored again when reused', async (t) => {
+  t.plan(3)
+  const broker = await Aedes.createBroker({
+    preConnect: (client, packet, done) => {
+      client.publish({ topic: 'held', payload: 'x', qos: 2 }, () => {})
+      setTimeout(done, 20, null, true)
+    }
+  })
+  t.after(() => broker.close())
+  const s = setup(broker)
+  await connect(s, { connect: { clientId: 'reuse', clean: false } })
+  const { messageId } = await nextPacket(s)
+  s.inStream.write({ cmd: 'pubrec', messageId })
+  t.assert.equal((await nextPacket(s)).cmd, 'pubrel')
+  s.inStream.write({ cmd: 'pubcomp', messageId })
+  await once(broker, 'ack')
+
+  s.client._nextId = messageId
+  s.client.publish({ topic: 'stored', payload: 'x', qos: 2 }, () => {})
+  t.assert.equal((await nextPacket(s)).messageId, messageId)
+  s.inStream.write({ cmd: 'pubrec', messageId })
+  await nextPacket(s)
+  const stored = await broker.persistence.outgoingStream({ id: 'reuse' }).toArray()
+  t.assert.deepEqual(stored.map(p => p.cmd), ['pubrel'], 'the PUBREC is recorded in the store')
+})
+
+// [MQTT-3.2.0-1]
+for (const clean of [true, false]) {
+  test(`messages published to a client before its CONNACK arrive after it, once [clean=${clean}]`, async (t) => {
+    t.plan(6)
+
+    const callbacks = []
+    const broker = await Aedes.createBroker({
+      authenticate: (client, username, password, done) => {
+        for (const qos of [0, 1]) {
+          callbacks.push(new Promise((resolve, reject) => {
+            client.publish({ topic: 'hello', payload: Buffer.from(`qos${qos}`), qos }, err => err ? reject(err) : resolve())
+          }))
+        }
+        // let the deliveries reach write() while the CONNACK is still pending
+        setTimeout(done, 20, null, true)
+      }
+    })
+    t.after(() => broker.close())
+
+    const s = setup(broker)
+    const connack = await connect(s, { connect: { clientId: 'early-delivery', clean } })
+    t.assert.equal(connack.cmd, 'connack', 'the first packet sent is the CONNACK')
+
+    const first = await nextPacket(s)
+    const second = await nextPacket(s)
+    t.assert.equal(first.payload.toString(), 'qos0')
+    t.assert.equal(second.payload.toString(), 'qos1')
+    t.assert.equal(second.qos, 1)
+    await checkNoPacket(t, s, 30)
+    await Promise.all(callbacks)
+    t.assert.ok(true, 'every publish callback succeeds')
+  })
+}
+
+for (const [state, flags] of [
+  ['while the CONNACK is pending', { connecting: true, connackSent: false }],
+  ['after a rejected CONNACK', { connecting: false, connected: false, connackSent: true }]
+]) {
+  test(`handle() drops a non-CONNECT packet ${state}`, async (t) => {
+    t.plan(1)
+
+    const broker = await Aedes.createBroker()
+    t.after(() => broker.close())
+    broker.on('publish', (packet, client) => {
+      if (client) t.assert.fail('the PUBLISH must not be routed')
+    })
+
+    const s = setup(broker)
+    Object.assign(s.client, flags)
+    await new Promise(resolve => {
+      handle(s.client, { cmd: 'publish', topic: 't/x', payload: Buffer.from('x'), qos: 0 }, resolve)
+    })
+    t.assert.ok(true, 'done is called without routing the PUBLISH')
+  })
+}
+
 // [MQTT-3.1.2-1], Guarded in mqtt-packet
 test('reject clients with wrong protocol name', async (t) => {
   t.plan(4)
@@ -752,6 +1330,98 @@ for (const ele of [
     ])
   })
 }
+
+test('a stale close of the old connection does not evict a newer client with the same id', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup' } })
+  await subscribe(t, a, 'foo', 0)
+
+  const release = await dropAndHoldClose(broker, a.client)
+  t.assert.equal(a.client.closed, true, 'old close started')
+
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup' } })
+  t.assert.equal(broker.clients.dup, b.client, 'new client registered')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  const [gone] = await aDisconnected
+  t.assert.equal(gone, a.client, 'old client still reports clientDisconnect')
+  t.assert.equal(broker.clients.dup, b.client, 'new client still registered')
+  t.assert.equal(b.client.closed, false)
+  t.assert.equal(broker.connectedClients, 1)
+  t.assert.equal(Object.keys(broker.clients).length, 1)
+})
+
+test('a takeover keeps the stored will of the new same-id client', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  const will = (topic) => ({ topic, payload: Buffer.from(topic), qos: 0, retain: false })
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup', will: will('will/a') } })
+
+  const willA = new Promise(resolve => broker.on('publish', (packet) => {
+    if (packet.topic === 'will/a') resolve()
+  }))
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup', will: will('will/b') } })
+  await willA
+  await delay(10)
+  t.assert.equal(broker.clients.dup, b.client)
+  const stored = await broker.persistence.getWill({ id: 'dup' })
+  t.assert.equal(stored?.topic, 'will/b', "B's stored will survives A's takeover close")
+})
+
+test('a stale close publishes its own will but keeps the stored will of the newer same-id client', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  const will = (topic) => ({ topic, payload: Buffer.from(topic), qos: 0, retain: false })
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup', will: will('will/a') } })
+  await subscribe(t, a, 'foo', 0)
+  const release = await dropAndHoldClose(broker, a.client)
+
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup', will: will('will/b') } })
+
+  const willA = new Promise(resolve => broker.on('publish', (packet) => {
+    if (packet.topic === 'will/a') resolve()
+  }))
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  await Promise.all([willA, aDisconnected])
+  await delay(10)
+  const stored = await broker.persistence.getWill({ id: 'dup' })
+  t.assert.equal(stored?.topic, 'will/b', "B's stored will survives A's close")
+})
+
+test('a stale clean close keeps the QoS 2 dedup state of the newer persistent same-id client', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'dup', clean: true } })
+  await subscribe(t, a, 'foo', 0)
+  const release = await dropAndHoldClose(broker, a.client)
+
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'dup', clean: false } })
+  b.inStream.write({ cmd: 'publish', topic: 'q2', payload: 'x', qos: 2, messageId: 7 })
+  const { value: pubrec } = await b.outStream.next()
+  t.assert.equal(pubrec.cmd, 'pubrec')
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  await aDisconnected
+  await delay(10)
+  const stored = await broker.persistence.incomingGetPacket({ id: 'dup' }, { messageId: 7 })
+  t.assert.equal(stored.messageId, 7, "B's dedup entry survives A's clean close")
+})
 
 // websocket based connections
 test('websocket clients have access to the request object', async (t) => {

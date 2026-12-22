@@ -209,7 +209,8 @@ test('return write errors to callback', async (t) => {
       writable: true,
       write: () => { throw new Error('error') }
     },
-    connecting: true
+    connecting: true,
+    connackSent: true
   }
   await new Promise(resolve => {
     write(client, {}, err => {

@@ -393,6 +393,22 @@ export async function checkNoPacket (t, s, timeoutMs = 10) {
 export function rawWrite (s, rawPacket) {
   s.conn.write(Buffer.from(rawPacket.replace(/ /g, ''), 'hex'))
 }
+
+/**
+ * Drops `client` (which must hold a subscription) and holds its close before finish(); returns release().
+ */
+export async function dropAndHoldClose (broker, client) {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const unsubscribe = broker.unsubscribe
+  broker.unsubscribe = (topic, func, done) =>
+    unsubscribe.call(broker, topic, func, (...args) => gate.then(() => done(...args)))
+  client.conn.destroy()
+  while (!client.closed) await delay(1)
+  broker.unsubscribe = unsubscribe
+  return release
+}
+
 /**
  * sleep
  */
