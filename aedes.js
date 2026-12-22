@@ -314,6 +314,13 @@ export class Aedes extends EventEmitter {
       p.messageExpiry = Date.now() + (p.properties.messageExpiryInterval * 1000)
     }
     const publishFuncs = p.qos > 0 ? publishFuncsQoS : publishFuncsSimple
+    if (p.qos === 2 && done) {
+      // 2nd arg: true once mq.emit ran, i.e. subscribers may have the message
+      const callerDone = done
+      done = function (err) {
+        callerDone.call(this, err, this.deliveryStarted)
+      }
+    }
 
     runSeries(new PublishState(this, client, packet), publishFuncs, p, done)
   }
@@ -589,6 +596,7 @@ function storeRetained (packet, done) {
 }
 
 function emitPacket (packet, done) {
+  this.deliveryStarted = true
   if (this.client) packet.clientId = this.client.id
   this.broker.mq.emit(packet, done)
 }
@@ -706,5 +714,6 @@ class PublishState {
     this.broker = broker
     this.client = client
     this.packet = packet
+    this.deliveryStarted = false
   }
 }
