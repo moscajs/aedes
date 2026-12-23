@@ -480,6 +480,60 @@ test('a message for an offline client with overlapped filters is queued once', a
   t.assert.deepEqual(queued.map(({ payload, qos }) => [payload.toString(), qos]), [['x', 1]])
 })
 
+// counts the calls that change a stored copy
+function countStoreChanges (persistence) {
+  const calls = { outgoingUpdate: 0, outgoingClearMessageId: 0 }
+  for (const name in calls) {
+    const method = persistence[name]
+    persistence[name] = function (...args) {
+      calls[name]++
+      return method.apply(this, args)
+    }
+  }
+  return calls
+}
+
+test('a message authorizeForward refuses while the connection closes stays stored', async (t) => {
+  const s = await createAndConnect(t, {
+    connect: { clean: false },
+    broker: { authorizeForward: () => null }
+  })
+  const { broker, client } = s
+  await subscribe(t, s, '#', 1)
+  const { persistence } = broker
+  const calls = countStoreChanges(persistence)
+  const enqueue = persistence.outgoingEnqueueCombi
+  persistence.outgoingEnqueueCombi = async function (...args) {
+    await enqueue.apply(this, args)
+    client.close()
+  }
+  await brokerPublish(s, { topic: 'hello/world', payload: 'x', qos: 1 })
+  await delay(20)
+  t.assert.deepEqual(calls, { outgoingUpdate: 0, outgoingClearMessageId: 0 })
+  t.assert.equal((await persistence.outgoingStream(client).toArray()).length, 1)
+})
+
+for (const [name, clean, retain] of [
+  ['a clean client', true, false],
+  ['a retained message sent on subscribe', false, true]
+]) {
+  test(`nothing is cleared when authorizeForward refuses a message with no stored copy: ${name}`, async (t) => {
+    let refused = 0
+    const s = await createAndConnect(t, {
+      connect: { clean },
+      broker: { authorizeForward: () => { refused++ } }
+    })
+    const calls = countStoreChanges(s.broker.persistence)
+    const message = { topic: 'hello/world', payload: 'x', qos: 1, retain }
+    if (retain) await brokerPublish(s, message)
+    await subscribe(t, s, '#', 1)
+    if (!retain) await brokerPublish(s, message)
+    await delay(20)
+    t.assert.equal(refused, 1)
+    t.assert.deepEqual(calls, { outgoingUpdate: 0, outgoingClearMessageId: 0 })
+  })
+}
+
 // Redis counts the copies of a message left: a second clear takes the copy of another client
 test('a message authorizeForward refuses while the queue is sent on connect is cleared once', async (t) => {
   const s = await createAndConnect(t, {

@@ -5,7 +5,7 @@ import Packet from 'aedes-packet'
 import memory from 'aedes-persistence'
 import mqemitter from 'mqemitter'
 import Client from './lib/client.js'
-import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, validateTopicName, cleanIncoming, willToPublish } from './lib/utils.js'
+import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, validateTopicName, cleanIncoming, willToPublish, receivesOwnPublish } from './lib/utils.js'
 import { SESSION_NEVER_EXPIRES, RECEIVE_MAXIMUM_DEFAULT, ReasonCodes } from './lib/constants.js'
 import pkg from './package.json' with { type: 'json' }
 
@@ -642,7 +642,12 @@ class DoEnqueues {
 
       const packet = that.packet
       const complete = that.complete
-      const recipients = onePerClient(subs, that.publisherId)
+      const { topic, publisherId } = that
+      // [MQTT-3.8.3-3] a no-local filter delivers nothing to the publisher. The live subscriptions are
+      // checked too: aedes-persistence-level returns one entry for several filters of a client
+      const isOwnNoLocal = ({ clientId, nl }) => nl && clientId === publisherId &&
+        !receivesOwnPublish(broker.clients[publisherId]?.subscriptions, topic)
+      const recipients = onePerClient(subs, isOwnNoLocal)
 
       that.packet = null
       that.complete = null
@@ -655,12 +660,10 @@ class DoEnqueues {
   }
 }
 
-// a client gets one delivery however many of its filters match, so it needs one stored copy;
-// a no-local filter delivers nothing to the publisher, so it needs none [MQTT-3.8.3-3]
-function onePerClient (subs, publisherId) {
+// a client gets one delivery however many of its filters match, so it needs one stored copy
+function onePerClient (subs, skip) {
   const seen = new Set()
-  return subs.filter(({ clientId, nl }) =>
-    !(nl && clientId === publisherId) && !seen.has(clientId) && seen.add(clientId))
+  return subs.filter(sub => !skip(sub) && !seen.has(sub.clientId) && seen.add(sub.clientId))
 }
 
 // + is 43

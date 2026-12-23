@@ -2549,6 +2549,21 @@ for (const [name, subscriptions, expected, copies] of [
   })
 }
 
+// aedes-persistence-level returns one entry for several filters of a client, with the options of the first one stored
+test('MQTT 5.0 an own publish is stored when the store returns only the no-local filter', { timeout: 5000 }, async (t) => {
+  const { broker, port } = await createServerAndConnect(t)
+  const { c, stored } = await connectNoLocal(t, broker, port, [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1 }])
+  const { persistence } = broker
+  const { subscriptionsByTopic } = persistence
+  persistence.subscriptionsByTopic = async function (topic) {
+    return (await subscriptionsByTopic.call(this, topic)).filter(sub => sub.nl)
+  }
+  c.send({ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos: 1, messageId: 2 })
+  const packets = [await c.next(), await c.next()]
+  t.assert.deepEqual(packets.map(p => p.cmd).sort(), ['puback', 'publish'])
+  t.assert.equal(stored.length, 1)
+})
+
 for (const [granted, qos] of [[1, 0], [0, 1], [0, 0]]) {
   test(`MQTT 5.0 a QoS ${qos} publish is not sent back to its publisher on a QoS ${granted} no-local filter`, { timeout: 5000 }, async (t) => {
     const { broker, port } = await createServerAndConnect(t)
