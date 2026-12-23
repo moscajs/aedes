@@ -588,7 +588,7 @@ test('MQTT 5.0 a resuming takeover does not publish the old session\'s delayed w
 })
 
 test('MQTT 5.0 a Clean Start reconnect publishes the pending delayed will', async (t) => {
-  t.plan(2)
+  t.plan(3)
   const { broker, connect } = await createServerAndConnect(t)
   const watcher = connect({ clientId: 'wcr-watch' })
   await once(watcher, 'connect')
@@ -605,17 +605,36 @@ test('MQTT 5.0 a Clean Start reconnect publishes the pending delayed will', asyn
   old.stream.destroy()
   while (broker.delayedWills.size < 1) await delay(5)
 
+  // hold the old will's publish until the new holder has left again
+  let openGate
+  const gate = new Promise(resolve => { openGate = resolve })
+  const authorizePublish = broker.authorizePublish
+  broker.authorizePublish = function (client, packet, done) {
+    if (packet.topic !== 'wcr/topic') return authorizePublish.call(this, client, packet, done)
+    gate.then(() => authorizePublish.call(this, client, packet, done))
+  }
   // the will is published before the CONNACK, so listen before connecting
   const willArrived = once(watcher, 'message').then(() => true)
-  const fresh = connect({ clientId: 'wcr-client', reconnectPeriod: 0, clean: true })
+  const fresh = connect({
+    clientId: 'wcr-client',
+    reconnectPeriod: 0,
+    clean: true,
+    properties: { sessionExpiryInterval: 60 },
+    will: delayedWill('wcr/new', 'new-bye')
+  })
   await once(fresh, 'connect')
+  fresh.stream.destroy()
+  while (broker.delayedWills.size < 1) await delay(5)
+  openGate()
   t.assert.ok(await withTimeout(willArrived, 2000, false), 'pending will published')
   await delay(QUIET_MS)
   t.assert.deepEqual(payloads, ['old-bye'], 'pending will published once at reconnect')
+  const stored = await broker.persistence.getWill({ id: 'wcr-client' })
+  t.assert.equal(stored?.topic, 'wcr/new', 'new will still stored')
 })
 
 // takes over 'wcc-client' while its close is held, then lets the close finish
-async function takeOverClosingClient (t, freshOpts) {
+async function takeOverClosingClient (t, freshOpts, oldWill = delayedWill('wcc/will', 'old-bye')) {
   const { broker, connect } = await createServerAndConnect(t)
   const watcher = connect({ clientId: 'wcc-watch' })
   await once(watcher, 'connect')
@@ -626,7 +645,7 @@ async function takeOverClosingClient (t, freshOpts) {
     clientId: 'wcc-client',
     reconnectPeriod: 0,
     properties: { sessionExpiryInterval: 60 },
-    will: delayedWill('wcc/will', 'old-bye')
+    will: oldWill
   })
   await once(old, 'connect')
   // dropAndHoldClose holds the close in its unsubscribe, so the client needs a subscription
@@ -639,31 +658,38 @@ async function takeOverClosingClient (t, freshOpts) {
   await once(fresh, 'connect')
   // finish() clears the will, so a set will means the old close is still held
   t.assert.ok(oldServerSide.will, 'old close still held at takeover')
-  return { broker, fresh, payloads, release, willArrived }
+  return { broker, fresh, oldServerSide, payloads, release, willArrived }
 }
 
-test('MQTT 5.0 a Clean Start takeover of a client that is already closing publishes its delayed will', async (t) => {
-  t.plan(4)
-  const { broker, fresh, payloads, release, willArrived } = await takeOverClosingClient(t, {
-    clean: true,
-    properties: { sessionExpiryInterval: 60 },
-    will: delayedWill('wcc/new', 'new-bye')
+for (const [kind, oldWill] of [
+  ['delayed', undefined],
+  ['zero-delay', { topic: 'wcc/will', payload: 'old-bye', qos: 0 }]
+]) {
+  test(`MQTT 5.0 a Clean Start takeover of a client that is already closing publishes its ${kind} will`, async (t) => {
+    t.plan(4)
+    const { broker, fresh, payloads, release, willArrived } = await takeOverClosingClient(t, {
+      clean: true,
+      properties: { sessionExpiryInterval: 60 },
+      will: delayedWill('wcc/new', 'new-bye')
+    }, oldWill)
+    // the new holder leaves before the old will goes out, so the id's slot is empty again
+    fresh.stream.destroy()
+    while (broker.delayedWills.size < 1) await delay(5)
+    release()
+    t.assert.ok(await withTimeout(willArrived, 2000, false), 'old will published')
+    await delay(QUIET_MS)
+    t.assert.deepEqual(payloads, ['old-bye'], 'old will published once')
+    const stored = await broker.persistence.getWill({ id: 'wcc-client' })
+    t.assert.equal(stored?.topic, 'wcc/new', 'new will still stored')
   })
-  // the new holder leaves before the old will goes out, so the id's slot is empty again
-  fresh.stream.destroy()
-  while (broker.delayedWills.size < 1) await delay(5)
-  release()
-  t.assert.ok(await withTimeout(willArrived, 2000, false), 'old will published')
-  await delay(QUIET_MS)
-  t.assert.deepEqual(payloads, ['old-bye'], 'old will published once')
-  const stored = await broker.persistence.getWill({ id: 'wcc-client' })
-  t.assert.equal(stored?.topic, 'wcc/new', 'new will still stored')
-})
+}
 
 test('MQTT 5.0 a resuming takeover of a client that is already closing does not publish its delayed will', async (t) => {
   t.plan(2)
-  const { payloads, release } = await takeOverClosingClient(t, { clean: false })
+  const { oldServerSide, payloads, release } = await takeOverClosingClient(t, { clean: false })
   release()
+  // finish() clears the will: wait for the held close to run
+  while (oldServerSide.will) await delay(5)
   await delay(QUIET_MS)
   t.assert.deepEqual(payloads, [], 'old will not published')
 })

@@ -348,7 +348,7 @@ export class Aedes extends EventEmitter {
       // over) before closing it. Mark the id as in-flight so the old client's
       // close doesn't expire/wipe the session this connection is resuming.
       this._takingOver.add(client.id)
-      // Clean Start ends the old session, so its close sends the delayed will now (§3.1.3.2.2)
+      // Clean Start ends the old session, so its close sends the delayed will now
       if (client._cleanStart) this.clients[client.id]._sessionEndedByCleanStart = true
       this.clients[client.id].disconnect({ reasonCode: ReasonCodes.SESSION_TAKEN_OVER }, function closeClient () {
         that._finishRegisterClient(client)
@@ -369,8 +369,8 @@ export class Aedes extends EventEmitter {
     this.connectedClients++
     this.clients[client.id] = client
     client._registered = true
-    // fired once this client holds the id, so the will's cleanup keeps this client's stored will
-    if (endedWillTimer) endedWillTimer.onFire()
+    // this client's storeWill already replaced the old will, so the cleanup must keep it
+    if (endedWillTimer) endedWillTimer.onFire(true)
     this.emit('client', client)
     this.publish({
       topic: $SYS_PREFIX + this.id + '/new/clients',
@@ -511,8 +511,8 @@ export class Aedes extends EventEmitter {
       return
     }
     const that = this
-    this._armIdTimer(this.delayedWills, client.id, delaySeconds * 1000, function fireWill () {
-      that.publishWill(client, will)
+    this._armIdTimer(this.delayedWills, client.id, delaySeconds * 1000, function fireWill (keepStored) {
+      that.publishWill(client, will, keepStored)
     })
   }
 
