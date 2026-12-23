@@ -84,6 +84,20 @@ test('publishes birth', async (t) => {
   })
 })
 
+test('the granted QoS is worked out again after another broker restarts', async (t) => {
+  const mq = mqemitter()
+  const s = await createAndConnect(t, { broker: { id: 'A', mq } })
+  await subscribe(t, s, 'a/+', 2)
+
+  // the restarted broker counts from 0 again, so both messages carry the same counter
+  for (const qos of [1, 2]) {
+    await new Promise(resolve => mq.emit({ topic: '$SYS/B/birth', payload: Buffer.from('B') }, resolve))
+    mq.emit({ cmd: 'publish', brokerId: 'B', brokerCounter: 1, topic: 'a/b', payload: Buffer.from('x'), qos })
+    const packet = await nextPacketWithTimeOut(s, 1000)
+    t.assert.equal(packet?.qos, qos)
+  }
+})
+
 for (const topic of ['$mcollina', '$SYS']) {
   test(`does not forward $ prefixed topics to # subscription - ${topic}`, async (t) => {
     t.plan(5)

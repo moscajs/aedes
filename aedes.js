@@ -253,10 +253,12 @@ export class Aedes extends EventEmitter {
     this.mq.on($SYS_PREFIX + '+/birth', function brokerBorn (packet, done) {
       const brokerId = packet.payload.toString()
 
-      // reset duplicates counter
+      // its message counter starts again at 0: forget what is keyed by it
       if (brokerId !== that.id) {
         for (const clientId in that.clients) {
-          delete that.clients[clientId].duplicates[brokerId]
+          const client = that.clients[clientId]
+          delete client.duplicates[brokerId]
+          client._lastGrant.brokerId = undefined
         }
       }
 

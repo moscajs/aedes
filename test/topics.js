@@ -11,7 +11,7 @@ import {
   subscribe,
   subscribeMultiple,
 } from './helper.js'
-import { cappedQoS, topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
+import { cappedQoS, grantedQoS, topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
 
 test('validation of `null` topic', (t) => {
   // issue #780
@@ -653,27 +653,32 @@ test('over-limit QoS 2 PUBLISH is rejected without sending PUBREC', async (t) =>
   await checkNoPacket(t, s) // rejected before the PUBREC is written
 })
 
+// counts how often all the subscriptions of a client are read
+function countScans (client) {
+  const scans = { count: 0 }
+  client.subscriptions = new Proxy(client.subscriptions, {
+    ownKeys (target) {
+      scans.count++
+      return Reflect.ownKeys(target)
+    }
+  })
+  return scans
+}
+
 for (const { clean, qos } of [{ clean: true, qos: 1 }, { clean: false, qos: 1 }, { clean: false, qos: 0 }]) {
   test(`a message matching several QoS ${qos} filters reads the subscriptions once (clean=${clean})`, async (t) => {
     const s = await createAndConnect(t, { connect: { clean, clientId: 'abcde' } })
     const filters = ['a/b/c', '+/b/c', 'a/+/c', 'a/b/+', 'a/#', '#']
     await subscribeMultiple(t, s, filters.map(topic => ({ topic, qos })), filters.map(() => qos))
 
-    let scans = 0
-    s.client.subscriptions = new Proxy(s.client.subscriptions, {
-      ownKeys (target) {
-        scans++
-        return Reflect.ownKeys(target)
-      }
-    })
-
+    const scans = countScans(s.client)
     for (const payload of ['first', 'second']) {
-      scans = 0
+      scans.count = 0
       await brokerPublish(s, { topic: 'a/b/c', payload, qos: 2 })
       const packet = await nextPacket(s)
       t.assert.equal(packet.payload.toString(), payload)
       t.assert.equal(packet.qos, qos)
-      t.assert.equal(scans, 1)
+      t.assert.equal(scans.count, 1)
     }
   })
 }
@@ -691,4 +696,34 @@ test('the granted QoS is worked out again for each message', async (t) => {
   t.assert.equal(await publishAndGetQoS('b/x'), 2)
   await subscribe(t, s, 'a/+', 2)
   t.assert.equal(await publishAndGetQoS('a/x'), 2)
+})
+
+test('retained messages sent on subscribe do not read the other subscriptions', async (t) => {
+  const s = await createAndConnect(t)
+  for (const topic of ['a/b', 'a/c']) {
+    await brokerPublish(s, { topic, payload: 'x', qos: 2, retain: true })
+  }
+  await subscribe(t, s, 'other', 2)
+
+  const scans = countScans(s.client)
+  await subscribe(t, s, 'a/+', 1)
+  for (let i = 0; i < 2; i++) {
+    const packet = await nextPacket(s)
+    t.assert.equal(packet.retain, true)
+    t.assert.equal(packet.qos, 1)
+  }
+  t.assert.equal(scans.count, 0)
+})
+
+test('grantedQoS keeps the answer for one message only', (t) => {
+  const client = { id: 'abcde', subscriptions: { '#': { qos: 1 } }, _lastGrant: {} }
+  const packet = { brokerId: 'A', brokerCounter: 1, topic: 'a', qos: 2 }
+  t.assert.equal(grantedQoS(client, packet), 1)
+  for (const other of [{ brokerId: 'B' }, { brokerCounter: 2 }, { topic: 'b' }]) {
+    client.subscriptions['#'].qos = 1
+    t.assert.equal(grantedQoS(client, packet), 1)
+    client.subscriptions['#'].qos = 2
+    t.assert.equal(grantedQoS(client, packet), 1, 'kept for the same message')
+    t.assert.equal(grantedQoS(client, { ...packet, ...other }), 2, `worked out again for ${JSON.stringify(other)}`)
+  }
 })
