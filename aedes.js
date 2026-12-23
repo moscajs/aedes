@@ -633,7 +633,8 @@ class DoEnqueues {
         return
       }
 
-      if (that.topic.indexOf($SYS_PREFIX) === 0) {
+      // [MQTT-4.7.2-1] wildcard-first filters never match a $ topic
+      if (that.topic[0] === '$') {
         subs = subs.filter(removeSharp)
       }
 

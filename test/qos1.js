@@ -525,6 +525,32 @@ test('a rewrite on session restore replaces the stored filter', async (t) => {
   t.assert.deepEqual(outgoing.map(p => p.topic), ['public/eve'], 'only the granted filter may queue offline')
 })
 
+for (const filter of ['#', '+/bar']) {
+  test(`a $ topic is not queued offline for a ${filter} subscription [MQTT-4.7.2-1]`, async (t) => {
+    const opts = { clean: false, clientId: 'abcde' }
+    const { broker, publisher, subscriber } = await createPubSub(t, {
+      subscriber: opts
+    })
+
+    await subscribe(t, subscriber, filter, 1)
+    subscriber.inStream.end()
+    await delay(50)
+
+    for (const [topic, messageId] of [['$foo/bar', 42], ['foo/bar', 43]]) {
+      const processed = published(broker, topic)
+      await publish(t, publisher, { cmd: 'publish', topic, payload: 'world', qos: 1, messageId })
+      await processed
+    }
+
+    const subscriber2 = setup(broker)
+    await connect(subscriber2, { connect: opts })
+    const packet = await nextPacket(subscriber2)
+    t.assert.equal(packet.topic, 'foo/bar', 'the non-$ topic is delivered on resume')
+    subscriber2.inStream.write({ cmd: 'puback', messageId: packet.messageId })
+    await checkNoPacket(t, subscriber2, 10)
+  })
+}
+
 // `live` is what the first reconnect receives, `stored` what is left after it and after three
 for (const { name, authorizer, live, stored: expected } of [
   {
