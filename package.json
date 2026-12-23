@@ -116,7 +116,7 @@
 	"dependencies": {
 		"aedes-packet": "^5.0.0",
 		"aedes-persistence": "^11.0.0",
-		"mqemitter": "^7.1.0",
+		"mqemitter": "^7.2.0",
 		"mqtt-packet": "^10.0.0"
 	},
 	"peerDependencies": {
