@@ -534,7 +534,7 @@ for (const [name, clean, retain] of [
   })
 }
 
-// Redis counts the copies of a message left: a second clear takes the copy of another client
+// the live delivery and the queue sent on connect both handle this message
 test('a message authorizeForward refuses while the queue is sent on connect is cleared once', async (t) => {
   const s = await createAndConnect(t, {
     connect: { clean: false },
