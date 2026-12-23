@@ -653,7 +653,11 @@ class DoEnqueues {
 // a client gets one delivery however many of its filters match, so it needs one stored copy
 function onePerClient (subs) {
   const seen = new Set()
-  return subs.filter(({ clientId }) => !seen.has(clientId) && seen.add(clientId))
+  return subs.filter(({ clientId }) => {
+    if (seen.has(clientId)) return false
+    seen.add(clientId)
+    return true
+  })
 }
 
 // + is 43

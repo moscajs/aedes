@@ -431,8 +431,9 @@ for (const subs of [
         t.assert.equal(packet?.payload?.toString(), payload)
         packets.push(packet)
       }
-      for (const { qos, messageId } of packets) {
-        if (qos === 1) {
+      for (const packet of packets) {
+        const { messageId } = packet
+        if (packet.qos === 1) {
           s.inStream.write({ cmd: 'puback', messageId })
         } else {
           s.inStream.write({ cmd: 'pubrec', messageId })
@@ -480,7 +481,6 @@ test('a message for an offline client with overlapped filters is queued once', a
   t.assert.deepEqual(queued.map(({ payload, qos }) => [payload.toString(), qos]), [['x', 1]])
 })
 
-// counts the calls that change a stored copy
 function countStoreChanges (persistence) {
   const calls = { outgoingUpdate: 0, outgoingClearMessageId: 0 }
   for (const name in calls) {
@@ -534,7 +534,6 @@ for (const [name, clean, retain] of [
   })
 }
 
-// the live delivery and the queue sent on connect both handle this message
 test('a message authorizeForward refuses while the queue is sent on connect is cleared once', async (t) => {
   const s = await createAndConnect(t, {
     connect: { clean: false },
