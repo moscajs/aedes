@@ -551,8 +551,9 @@ export class Aedes extends EventEmitter {
     return (holder !== undefined && holder !== client) || this._takingOver.has(client.id)
   }
 
-  // Authorize and publish a client's will, then remove it from persistence.
-  publishWill (client, will) {
+  // Authorize and publish a client's will, then remove it from persistence
+  // unless `keepStored`: a superseded client's stored will belongs to the newer connection.
+  publishWill (client, will, keepStored = false) {
     const that = this
     this.authorizePublish(client, will, function (err) {
       if (err) { return cleanup() }
@@ -560,7 +561,7 @@ export class Aedes extends EventEmitter {
     })
     function cleanup () {
       // checked now, not at close: a newer connection may have stored its own will meanwhile
-      if (that._idHeldByOther(client)) return
+      if (keepStored || that._idHeldByOther(client)) return
       that.persistence.delWill({ id: client.id, brokerId: that.id })
         .then(noop, (err) => that.emit('error', err))
     }
