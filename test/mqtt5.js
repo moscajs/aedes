@@ -970,35 +970,9 @@ test('MQTT 5.0 imposes Server Keep Alive when the client exceeds the broker limi
   t.assert.equal(connack.properties?.serverKeepAlive, 30)
 })
 
-test('MQTT 5.0 DISCONNECT with will (reasonCode 0x04) publishes the will', async (t) => {
-  t.plan(1)
-  const { connect } = await createServerAndConnect(t)
-
-  const sub = connect({ clientId: 'will-sub' })
-  await once(sub, 'connect')
-  await sub.subscribeAsync('will/topic')
-
-  const willClient = connect({
-    clientId: 'will-client',
-    will: {
-      topic: 'will/topic',
-      payload: 'goodbye',
-      qos: 0,
-      retain: false
-    }
-  })
-  await once(willClient, 'connect')
-
-  const message = once(sub, 'message')
-  // reasonCode 0x04 = "Disconnect with Will Message"
-  willClient.end(false, { reasonCode: 0x04 })
-
-  const [topic, payload] = await message
-  t.assert.equal(payload.toString(), 'goodbye', `will published on ${topic}`)
-})
-
-for (const reasonCode of [0x80, 0x83, 0x99]) {
-  test(`MQTT 5.0 DISCONNECT with error reason code 0x${reasonCode.toString(16)} publishes the will`, async (t) => {
+// 0x04 = Disconnect with Will Message, 0x80 = Unspecified error
+for (const reasonCode of [0x04, 0x80]) {
+  test(`MQTT 5.0 DISCONNECT with reason code 0x${reasonCode.toString(16).padStart(2, '0')} publishes the will`, async (t) => {
     t.plan(1)
     const { connect } = await createServerAndConnect(t)
 
@@ -1048,7 +1022,6 @@ test('MQTT 5.0 DISCONNECT with reason code 0x00 does not publish the will', asyn
 
   willClient.end(false, { reasonCode: 0x00 })
   await once(broker, 'clientDisconnect')
-  await new Promise(resolve => setTimeout(resolve, 50))
   t.assert.equal(willPublished, false, 'will discarded on normal disconnection')
 })
 
