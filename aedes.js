@@ -192,7 +192,8 @@ export class Aedes extends EventEmitter {
       const batchSize = 16 // default highWatermark for Writable in ObjectMode
 
       async function checkAndPublish (will) {
-        const notPublish = that.brokers[will.brokerId] !== undefined && that.brokers[will.brokerId] + (3 * opts.heartbeatInterval) >= Date.now()
+        // this broker is alive, even when the mq is too busy to deliver its own heartbeat
+        const notPublish = will.brokerId === that.id || (that.brokers[will.brokerId] !== undefined && that.brokers[will.brokerId] + (3 * opts.heartbeatInterval) >= Date.now())
         if (notPublish) {
           return
         }
@@ -229,7 +230,7 @@ export class Aedes extends EventEmitter {
 
       // delete old brokers
       for (const broker in that.brokers) {
-        if (that.brokers[broker] + (3 * opts.heartbeatInterval) < Date.now()) {
+        if (broker !== that.id && that.brokers[broker] + (3 * opts.heartbeatInterval) < Date.now()) {
           delete that.brokers[broker]
         }
       }

@@ -663,6 +663,50 @@ test('don\'t deliver a will if broker alive', async (t) => {
   t.assert.equal(received.length, 0, 'received no will')
 })
 
+for (const filtered of [true, false]) {
+  test(`don't deliver the will of a connected client after the mq stalled (streamWill ${filtered ? 'skips' : 'returns'} the wills of known brokers)`, async (t) => {
+    t.plan(4)
+
+    const heartbeatInterval = 50
+    const s = await createAndConnect(t, {
+      broker: { heartbeatInterval, concurrency: 1 },
+      connect: addWillToOpts({})
+    })
+    const broker = s.broker
+    const received = willsFromBroker(broker)
+    if (!filtered) {
+      const persistence = broker.persistence
+      const streamWill = persistence.streamWill
+      // don't pass broker.brokers to streamWill
+      persistence.streamWill = () => streamWill.call(persistence)
+    }
+
+    // let the broker store its own heartbeat
+    await new Promise(resolve => {
+      broker.mq.on('$SYS/+/heartbeat', function onHeartbeat (packet, cb) {
+        broker.mq.removeListener('$SYS/+/heartbeat', onHeartbeat)
+        cb()
+        resolve()
+      })
+    })
+
+    // hold the only mq slot until a will sweep finds the own heartbeat too old
+    let release
+    broker.mq.on('stall', (packet, cb) => { release = cb })
+    broker.mq.emit({ topic: 'stall' })
+    await delay(heartbeatInterval * 9)
+    const ownHeartbeat = broker.brokers[broker.id]
+    release()
+
+    // let the publishes queued during the stall go out
+    await delay(heartbeatInterval * 2)
+    t.assert.equal(received.length, 0, 'received no will')
+    t.assert.notEqual(ownHeartbeat, undefined, 'the broker still knows itself')
+    t.assert.ok(await broker.persistence.getWill({ id: s.client.id }), 'the will is still stored')
+    t.assert.equal(s.client.connected, true, 'the client is still connected')
+  })
+}
+
 test('handle will publish error', async (t) => {
   t.plan(1)
 
