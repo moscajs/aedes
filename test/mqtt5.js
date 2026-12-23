@@ -1792,6 +1792,61 @@ for (const [name, value, reasonCode] of [
   })
 }
 
+// a SUBSCRIBE without the required header flags
+const malformedPacket = Buffer.from([0x80, 0])
+
+test('MQTT 5.0 a packet the parser refuses is rejected with DISCONNECT 0x81', async (t) => {
+  t.plan(4)
+  const { broker, port } = await createServerAndConnect(t)
+  const errors = []
+  broker.on('clientError', (client, err) => errors.push(err.code))
+  const disconnected = once(broker, 'clientDisconnect')
+  const raw = rawClient(t, port)
+  raw.send({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0 })
+  await raw.next() // CONNACK
+  raw.raw.write(malformedPacket)
+
+  const disconnect = await raw.next()
+  t.assert.equal(disconnect.cmd, 'disconnect')
+  t.assert.equal(disconnect.reasonCode, 0x81)
+  await raw.closed
+  t.assert.equal((await disconnected)[0].disconnectReasonCode, 0x81)
+  t.assert.deepEqual(errors, ['MALFORMED_PACKET'])
+})
+
+test('a packet the parser refuses closes an MQTT 3.1.1 connection without a DISCONNECT', async (t) => {
+  t.plan(2)
+  const { broker, port } = await createServerAndConnect(t)
+  const clientError = once(broker, 'clientError')
+  const raw = rawClient(t, port, 4)
+  raw.send({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId: 'a', clean: true, keepalive: 0 })
+  await raw.next() // CONNACK
+  raw.raw.write(malformedPacket)
+
+  t.assert.equal((await clientError)[1].code, 'MALFORMED_PACKET')
+  await raw.closed
+  t.assert.deepEqual(raw.seen.map(p => p.cmd), ['connack'])
+})
+
+test('a CONNECT with a protocol version above 5 is rejected with CONNACK 0x84', async (t) => {
+  t.plan(5)
+  const { broker, port } = await createServerAndConnect(t)
+  const connectionError = once(broker, 'connectionError')
+  const raw = rawClient(t, port)
+  const packet = raw.encode({ cmd: 'connect', protocolVersion: 5, clientId: 'a', clean: true, keepalive: 0 })
+  packet[8] = 6
+  raw.raw.write(packet)
+
+  const connack = await raw.next()
+  t.assert.equal(connack.cmd, 'connack')
+  t.assert.equal(connack.reasonCode, 0x84)
+  const [, err] = await connectionError
+  t.assert.equal(err.message, 'Invalid protocol version')
+  t.assert.equal(err.reasonCode, 0x84)
+  await raw.closed
+  t.assert.equal(broker.connectedClients, 0)
+})
+
 for (const [name, value] of [['sessionExpiryInterval', 9], ['topicAlias', 1], ['subscriptionIdentifier', 7]]) {
   test(`MQTT 5.0 CONNECT with ${name} in its will is rejected with 0x81`, async (t) => {
     t.plan(3)
