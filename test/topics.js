@@ -9,6 +9,7 @@ import {
   nextPacket,
   nextPacketWithTimeOut,
   subscribe,
+  subscribeMultiple,
 } from './helper.js'
 import { cappedQoS, topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
 
@@ -650,4 +651,44 @@ test('over-limit QoS 2 PUBLISH is rejected without sending PUBREC', async (t) =>
   const [, err] = await once(s.broker, 'clientError')
   t.assert.equal(err.message, 'topic has too many levels', 'raise an error')
   await checkNoPacket(t, s) // rejected before the PUBREC is written
+})
+
+for (const { clean, qos } of [{ clean: true, qos: 1 }, { clean: false, qos: 1 }, { clean: false, qos: 0 }]) {
+  test(`a message matching several QoS ${qos} filters reads the subscriptions once (clean=${clean})`, async (t) => {
+    const s = await createAndConnect(t, { connect: { clean, clientId: 'abcde' } })
+    const filters = ['a/b/c', '+/b/c', 'a/+/c', 'a/b/+', 'a/#', '#']
+    await subscribeMultiple(t, s, filters.map(topic => ({ topic, qos })), filters.map(() => qos))
+
+    let scans = 0
+    s.client.subscriptions = new Proxy(s.client.subscriptions, {
+      ownKeys (target) {
+        scans++
+        return Reflect.ownKeys(target)
+      }
+    })
+
+    for (const payload of ['first', 'second']) {
+      scans = 0
+      await brokerPublish(s, { topic: 'a/b/c', payload, qos: 2 })
+      const packet = await nextPacket(s)
+      t.assert.equal(packet.payload.toString(), payload)
+      t.assert.equal(packet.qos, qos)
+      t.assert.equal(scans, 1)
+    }
+  })
+}
+
+test('the granted QoS is worked out again for each message', async (t) => {
+  const s = await createAndConnect(t)
+  await subscribeMultiple(t, s, [{ topic: 'a/+', qos: 1 }, { topic: 'b/+', qos: 2 }], [1, 2])
+
+  const publishAndGetQoS = async (topic) => {
+    await brokerPublish(s, { topic, payload: 'x', qos: 2 })
+    return (await nextPacket(s)).qos
+  }
+
+  t.assert.equal(await publishAndGetQoS('a/x'), 1)
+  t.assert.equal(await publishAndGetQoS('b/x'), 2)
+  await subscribe(t, s, 'a/+', 2)
+  t.assert.equal(await publishAndGetQoS('a/x'), 2)
 })
