@@ -5,7 +5,7 @@ import Packet from 'aedes-packet'
 import memory from 'aedes-persistence'
 import mqemitter from 'mqemitter'
 import Client from './lib/client.js'
-import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, validateTopicName, cleanIncoming, willToPublish } from './lib/utils.js'
+import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, validateTopicName, cleanIncoming, willToPublish, retainClearedBrokerId } from './lib/utils.js'
 import { SESSION_NEVER_EXPIRES, RECEIVE_MAXIMUM_DEFAULT, ReasonCodes } from './lib/constants.js'
 import pkg from './package.json' with { type: 'json' }
 
@@ -255,8 +255,10 @@ export class Aedes extends EventEmitter {
 
       // reset duplicates counter
       if (brokerId !== that.id) {
+        const clearedId = retainClearedBrokerId(brokerId)
         for (const clientId in that.clients) {
           delete that.clients[clientId].duplicates[brokerId]
+          delete that.clients[clientId].duplicates[clearedId]
         }
       }
 
@@ -644,10 +646,25 @@ class DoEnqueues {
       that.complete = null
       that.topic = null
 
-      broker.persistence.outgoingEnqueueCombi(subs, packet)
+      enqueueByRap(broker, subs, packet)
         .then(() => complete(null), complete)
     }
   }
+}
+
+// [MQTT-3.3.1-9] (3.1.1), [MQTT-3.3.1-12/13] (5.0): queued copies honour each subscription's Retain As Published.
+function enqueueByRap (broker, subs, packet) {
+  const persistence = broker.persistence
+  if (!packet.retain) {
+    return persistence.outgoingEnqueueCombi(subs, packet)
+  }
+  const cleared = new Packet(packet, broker)
+  cleared.retain = false
+  cleared.brokerId = retainClearedBrokerId(packet.brokerId)
+  return Promise.all([
+    persistence.outgoingEnqueueCombi(subs.filter(sub => sub.rap), packet),
+    persistence.outgoingEnqueueCombi(subs.filter(sub => !sub.rap), cleared)
+  ])
 }
 
 // + is 43

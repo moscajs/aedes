@@ -8,6 +8,7 @@ import {
   createPubSub,
   delay,
   nextPacket,
+  nextPacketWithTimeOut,
   publish,
   setup,
   subscribe,
@@ -755,7 +756,8 @@ test('disconnect and retain messages with QoS 1 [clean=false]', async (t) => {
     qos: 1,
     dup: false,
     length: 14,
-    retain: true
+    // [MQTT-3.3.1-9] a queued copy matches an established subscription
+    retain: false
   }
 
   await subscribe(t, subscriber, 'hello', 1)
@@ -799,7 +801,8 @@ test('disconnect and two retain messages with QoS 1 [clean=false]', async (t) =>
     qos: 1,
     dup: false,
     length: 14,
-    retain: true
+    // [MQTT-3.3.1-9] a queued copy matches an established subscription
+    retain: false
   }
 
   await subscribe(t, subscriber, 'hello', 1)
@@ -853,5 +856,70 @@ test('disconnect and two retain messages with QoS 1 [clean=false]', async (t) =>
   delete packet3.messageId
   packet3.length = 14
   expected.payload = Buffer.from('world2')
+  // [MQTT-3.3.1-8] sent because of a new subscription
+  expected.retain = true
   t.assert.deepEqual(structuredClone(packet3), expected, 'packet must match')
 })
+
+// a retained-on-subscribe delivery to a persistent session is tracked like a live one
+async function retainedOnSubscribe (t, qos, subQos = qos, filter = 'hello') {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+  await new Promise(resolve => broker.publish({ topic: 'hello', payload: Buffer.from('world'), qos, retain: true }, resolve))
+  const subscriber = setup(broker)
+  await connect(subscriber, { connect: { clean: false, clientId: 'abcde' } })
+  await subscribe(t, subscriber, filter, subQos)
+  const packet = await nextPacket(subscriber)
+  t.assert.equal(packet.retain, true, 'retained-on-subscribe has RETAIN=1')
+  return { broker, subscriber, packet }
+}
+
+test('unacked QoS 1 retained-on-subscribe message is resent on resume [clean=false]', async (t) => {
+  const { broker, subscriber, packet } = await retainedOnSubscribe(t, 1)
+  subscriber.conn.destroy()
+  await delay(10)
+
+  const subscriber2 = setup(broker)
+  const connack = await connect(subscriber2, { connect: { clean: false, clientId: 'abcde' } })
+  t.assert.equal(connack.sessionPresent, true, 'session present is set to true')
+  const resent = await nextPacketWithTimeOut(subscriber2, 1000)
+  t.assert.equal(resent?.cmd, 'publish', 'retained message resent')
+  t.assert.equal(resent.messageId, packet.messageId, 'same packet identifier')
+  t.assert.equal(resent.retain, true)
+})
+
+test('PUBACKed QoS 1 retained-on-subscribe message is not resent on resume [clean=false]', async (t) => {
+  const { broker, subscriber, packet } = await retainedOnSubscribe(t, 1)
+  subscriber.inStream.write({ cmd: 'puback', messageId: packet.messageId })
+  await delay(10)
+  subscriber.conn.destroy()
+  await delay(10)
+
+  const subscriber2 = setup(broker)
+  await connect(subscriber2, { connect: { clean: false, clientId: 'abcde' } })
+  await checkNoPacket(t, subscriber2, 100)
+})
+
+test('QoS 2 retained-on-subscribe message gets a PUBREL after PUBREC [clean=false]', async (t) => {
+  const { broker, subscriber, packet } = await retainedOnSubscribe(t, 2)
+  const errors = []
+  broker.on('clientError', (client, err) => errors.push(err.message))
+  subscriber.inStream.write({ cmd: 'pubrec', messageId: packet.messageId })
+  const pubrel = await nextPacketWithTimeOut(subscriber, 1000)
+  t.assert.equal(pubrel?.cmd, 'pubrel')
+  t.assert.equal(pubrel.messageId, packet.messageId)
+  t.assert.deepEqual(errors, [])
+})
+
+for (const filter of ['hello', '+']) {
+  test(`QoS 1 retained message delivered at QoS 0 to ${filter} is not queued [clean=false]`, async (t) => {
+    const { broker, subscriber, packet } = await retainedOnSubscribe(t, 1, 0, filter)
+    t.assert.equal(packet.qos, 0)
+    subscriber.conn.destroy()
+    await delay(10)
+
+    const subscriber2 = setup(broker)
+    await connect(subscriber2, { connect: { clean: false, clientId: 'abcde' } })
+    await checkNoPacket(t, subscriber2, 100)
+  })
+}
