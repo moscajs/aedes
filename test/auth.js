@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import { once } from 'node:events'
 import Client from '../lib/client.js'
 import {
+  brokerPublish,
   connect,
   createAndConnect,
   nextPacket,
@@ -758,37 +759,46 @@ test('change a topic name inside authorizeForward method in QoS 1 mode', async (
   t.assert.deepEqual(structuredClone(packet), expected, 'packet matches')
 })
 
-test('send the packet returned by authorizeForward when resending the offline queue', async (t) => {
-  const broker = await Aedes.createBroker({
-    authorizeForward: (client, packet) => ({ ...packet, payload: Buffer.from('rewritten') })
+for (const qos of [1, 2]) {
+  test(`send the packet returned by authorizeForward when resending the offline queue [QoS ${qos}]`, async (t) => {
+    const broker = await Aedes.createBroker({
+      authorizeForward: (client, packet) => ({ ...packet, topic: 'rewritten', payload: Buffer.from('rewritten') })
+    })
+    t.after(() => broker.close())
+    const opts = { connect: { clean: false, clientId: 'offline-sub' } }
+    const queued = () => broker.persistence.outgoingStream({ id: 'offline-sub' }).toArray()
+
+    const s1 = setup(broker)
+    await connect(s1, opts)
+    await subscribe(t, s1, 'hello', qos)
+    s1.inStream.end()
+    await once(broker, 'clientDisconnect')
+
+    await brokerPublish(s1, { topic: 'hello', payload: Buffer.from('world'), qos })
+    t.assert.equal((await queued()).length, 1, 'the message is queued while offline')
+
+    const s2 = setup(broker)
+    await connect(s2, opts)
+    const packet = await nextPacket(s2)
+    t.assert.equal(packet.cmd, 'publish')
+    t.assert.equal(packet.qos, qos)
+    t.assert.equal(packet.topic, 'rewritten', 'rewritten topic on resume')
+    t.assert.deepEqual(packet.payload, Buffer.from('rewritten'), 'rewritten payload on resume')
+
+    const acked = once(broker, 'ack')
+    if (qos === 1) {
+      s2.inStream.write({ cmd: 'puback', messageId: packet.messageId })
+    } else {
+      s2.inStream.write({ cmd: 'pubrec', messageId: packet.messageId })
+      const pubrel = await nextPacket(s2)
+      t.assert.equal(pubrel.cmd, 'pubrel')
+      t.assert.equal(pubrel.messageId, packet.messageId)
+      s2.inStream.write({ cmd: 'pubcomp', messageId: packet.messageId })
+    }
+    await acked
+    t.assert.equal((await queued()).length, 0, 'the ack clears the stored message')
   })
-  t.after(() => broker.close())
-  const opts = { connect: { clean: false, clientId: 'offline-sub' } }
-
-  const s1 = setup(broker)
-  await connect(s1, opts)
-  await subscribe(t, s1, 'hello', 1)
-  s1.inStream.end()
-  await once(broker, 'clientDisconnect')
-
-  await new Promise((resolve, reject) => broker.publish({
-    topic: 'hello',
-    payload: Buffer.from('world'),
-    qos: 1
-  }, err => err ? reject(err) : resolve()))
-
-  const s2 = setup(broker)
-  await connect(s2, opts)
-  const packet = await nextPacket(s2)
-  t.assert.equal(packet.cmd, 'publish')
-  t.assert.equal(packet.qos, 1)
-  t.assert.deepEqual(packet.payload, Buffer.from('rewritten'), 'rewritten payload on resume')
-
-  s2.inStream.write({ cmd: 'puback', messageId: packet.messageId })
-  await new Promise(resolve => setImmediate(resolve))
-  const queued = await broker.persistence.outgoingStream({ id: 'offline-sub' }).toArray()
-  t.assert.equal(queued.length, 0, 'the PUBACK clears the stored message')
-})
+}
 
 for (const cleanSession of [true, false]) {
   test(`unauthorized forward publish in QoS 1 mode [clean=${cleanSession}]`, async (t) => {
