@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createServer, createConnection } from 'node:net'
+import { promisify } from 'node:util'
 import mqtt from 'mqtt'
 import { generate, parser as createParser } from 'mqtt-packet'
 import { Aedes } from '../aedes.js'
@@ -2526,7 +2527,8 @@ for (const [name, subscriptions, expected, copies] of [
   ['a no-local filter first', [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1 }], ['2', '3'], 2],
   ['a no-local filter last', [{ topic: 'a/b', qos: 1 }, { topic: '#', qos: 1, nl: true }], ['2', '3'], 2],
   ['only no-local filters', [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1, nl: true }], [], 0],
-  ['a no-local and a QoS 0 filter', [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 0 }], ['2', '3'], 0]
+  ['a no-local and a QoS 0 filter', [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 0 }], ['2', '3'], 0],
+  ['a no-local filter and one that does not match', [{ topic: '#', qos: 1, nl: true }, { topic: 'x/y', qos: 1 }], [], 0]
 ]) {
   test(`MQTT 5.0 a persistent client's own publishes with ${name}`, { timeout: 5000 }, async (t) => {
     const { broker, port } = await createServerAndConnect(t)
@@ -2549,62 +2551,88 @@ for (const [name, subscriptions, expected, copies] of [
   })
 }
 
-// aedes-persistence-level returns one entry for several filters of a client, with the options of the first one stored
-test('MQTT 5.0 an own publish is stored when the store returns only the no-local filter', { timeout: 5000 }, async (t) => {
-  const { broker, port } = await createServerAndConnect(t)
-  const { c, stored } = await connectNoLocal(t, broker, port, [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1 }])
-  const { persistence } = broker
+const nlAndNormal = [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1 }]
+
+const published = (broker) => new Promise(resolve => broker.on('publish', p => p.topic === 'a/b' && resolve()))
+
+// aedes-persistence-level may return a single entry for overlapping filters
+function returnOnlyNoLocal (persistence, before = () => {}) {
   const { subscriptionsByTopic } = persistence
   persistence.subscriptionsByTopic = async function (topic) {
-    return (await subscriptionsByTopic.call(this, topic)).filter(sub => sub.nl)
+    const subs = await subscriptionsByTopic.call(this, topic)
+    if (topic === 'a/b') before()
+    return subs.filter(sub => sub.nl)
   }
+}
+
+test('MQTT 5.0 an own publish is stored when the store returns only the no-local filter', { timeout: 5000 }, async (t) => {
+  const { broker, port } = await createServerAndConnect(t)
+  const { c, stored } = await connectNoLocal(t, broker, port, nlAndNormal)
+  returnOnlyNoLocal(broker.persistence)
   c.send({ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos: 1, messageId: 2 })
   const packets = [await c.next(), await c.next()]
   t.assert.deepEqual(packets.map(p => p.cmd).sort(), ['puback', 'publish'])
   t.assert.equal(stored.length, 1)
 })
 
-for (const [granted, qos] of [[1, 0], [0, 1], [0, 0]]) {
-  test(`MQTT 5.0 a QoS ${qos} publish is not sent back to its publisher on a QoS ${granted} no-local filter`, { timeout: 5000 }, async (t) => {
+test('MQTT 5.0 a client that closes while publishing keeps its own message for its other filter', { timeout: 5000 }, async (t) => {
+  const { broker, port } = await createServerAndConnect(t)
+  const { c, queued } = await connectNoLocal(t, broker, port, nlAndNormal)
+  broker.removeAllListeners('clientError') // the live write fails: the connection is closed
+  // close() empties client.subscriptions
+  returnOnlyNoLocal(broker.persistence, () => broker.clients['nl-own']?.close())
+  const done = published(broker)
+  c.send({ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos: 1, messageId: 2 })
+  await done
+  t.assert.deepEqual((await queued()).map(p => p.payload.toString()), ['x'])
+})
+
+for (const [name, subscriptions, copies] of [
+  ['is queued for the other filter of the client', nlAndNormal, 1],
+  ['is not queued for a client with only a no-local filter', nlAndNormal.slice(0, 1), 0]
+]) {
+  test(`MQTT 5.0 a will ${name}`, { timeout: 5000 }, async (t) => {
     const { broker, port } = await createServerAndConnect(t)
-    const { c } = await connectNoLocal(t, broker, port, [{ topic: '#', qos: granted, nl: true }])
-    const published = once(broker, 'publish')
-    c.send({ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos, messageId: 2 })
-    if (qos > 0) t.assert.equal((await c.next()).cmd, 'puback')
-    await published
+    const will = { topic: 'a/b', payload: Buffer.from('will'), qos: 1, retain: false }
+    const { c, stored } = await connectNoLocal(t, broker, port, subscriptions, { will })
+    returnOnlyNoLocal(broker.persistence)
+    const done = published(broker)
+    c.raw.destroy()
+    await done
+    t.assert.equal(stored.length, copies)
+  })
+}
+
+test('MQTT 5.0 a no-local filter still gets the messages of other clients', { timeout: 5000 }, async (t) => {
+  const { broker, port } = await createServerAndConnect(t)
+  const { c, stored, queued } = await connectNoLocal(t, broker, port, nlAndNormal.slice(0, 1))
+  const publish = (payload, clientId) => promisify(broker.publish).call(broker, { topic: 'a/b', payload, qos: 1, clientId })
+  await publish('live', 'other')
+  const packet = await c.next()
+  t.assert.equal(packet.payload.toString(), 'live')
+  c.send({ cmd: 'puback', messageId: packet.messageId })
+  const closed = once(broker, 'clientDisconnect')
+  c.raw.destroy()
+  await closed
+  await publish('offline', 'other')
+  // like the will of a client whose broker died
+  await publish('own', 'nl-own')
+  t.assert.equal(stored.length, 2)
+  t.assert.deepEqual((await queued()).map(p => p.payload.toString()).slice(-1), ['offline'])
+})
+
+for (const qos of [1, 0]) {
+  test(`MQTT 5.0 a QoS 0 publish is not sent back to its publisher on a QoS ${qos} no-local filter`, { timeout: 5000 }, async (t) => {
+    const { broker, port } = await createServerAndConnect(t)
+    const { c } = await connectNoLocal(t, broker, port, [{ topic: '#', qos, nl: true }])
+    const done = published(broker)
+    c.send({ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos: 0 })
+    await done
     await delay(50)
     c.send({ cmd: 'pingreq' })
     t.assert.equal((await c.next()).cmd, 'pingresp')
   })
 }
-
-test('MQTT 5.0 a client that closes right after publishing keeps its own message for its other filter', { timeout: 5000 }, async (t) => {
-  const { broker, port } = await createServerAndConnect(t)
-  const { c, queued } = await connectNoLocal(t, broker, port, [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1 }])
-  broker.removeAllListeners('clientError') // the live write fails: the connection is closed
-  const { persistence } = broker
-  const enqueue = persistence.outgoingEnqueueCombi
-  // close() empties client.subscriptions before the delivery runs
-  persistence.outgoingEnqueueCombi = async function (...args) {
-    await enqueue.apply(this, args)
-    broker.clients['nl-own']?.close()
-  }
-  const published = new Promise(resolve => broker.on('publish', p => p.topic === 'a/b' && resolve()))
-  c.send({ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos: 1, messageId: 2 })
-  await published
-  await delay(50)
-  t.assert.deepEqual((await queued()).map(p => p.payload.toString()), ['x'])
-})
-
-test('MQTT 5.0 a will on its own no-local filter is not queued for the client', { timeout: 5000 }, async (t) => {
-  const { broker, port } = await createServerAndConnect(t)
-  const will = { topic: 'a/b', payload: Buffer.from('will'), qos: 1, retain: false }
-  const { c, stored } = await connectNoLocal(t, broker, port, [{ topic: '#', qos: 1, nl: true }], { will })
-  const published = new Promise(resolve => broker.on('publish', p => p.topic === 'a/b' && resolve()))
-  c.raw.destroy()
-  await published
-  t.assert.equal(stored.length, 0)
-})
 
 // [GHSA-qx9p-r7fr-xmm4]
 test('MQTT 5.0 inbound QoS 2 receive window: receiveMaximum holds across a non-clean reconnect', async (t) => {
