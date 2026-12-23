@@ -608,6 +608,8 @@ function enqueueOffline (packet, done) {
   enqueuer.packet = packet
   enqueuer.topic = packet.topic
   enqueuer.broker = this.broker
+  // emitPacket sets packet.clientId later
+  enqueuer.publisherId = this.client ? this.client.id : packet.clientId
   this.broker.persistence.subscriptionsByTopic(packet.topic)
     .then(subs => enqueuer.done(null, subs), enqueuer.done)
 }
@@ -619,6 +621,7 @@ class DoEnqueues {
     this.packet = null
     this.topic = null
     this.broker = null
+    this.publisherId = null
 
     const that = this
 
@@ -639,21 +642,25 @@ class DoEnqueues {
 
       const packet = that.packet
       const complete = that.complete
+      const recipients = onePerClient(subs, that.publisherId)
 
       that.packet = null
       that.complete = null
       that.topic = null
+      that.publisherId = null
 
-      broker.persistence.outgoingEnqueueCombi(onePerClient(subs), packet)
+      broker.persistence.outgoingEnqueueCombi(recipients, packet)
         .then(() => complete(null), complete)
     }
   }
 }
 
-// a client gets one delivery however many of its filters match, so it needs one stored copy
-function onePerClient (subs) {
+// a client gets one delivery however many of its filters match, so it needs one stored copy;
+// a no-local filter delivers nothing to the publisher, so it needs none [MQTT-3.8.3-3]
+function onePerClient (subs, publisherId) {
   const seen = new Set()
-  return subs.filter(({ clientId }) => !seen.has(clientId) && seen.add(clientId))
+  return subs.filter(({ clientId, nl }) =>
+    !(nl && clientId === publisherId) && !seen.has(clientId) && seen.add(clientId))
 }
 
 // + is 43
