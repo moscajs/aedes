@@ -646,10 +646,20 @@ class DoEnqueues {
       that.complete = null
       that.topic = null
 
-      broker.persistence.outgoingEnqueueCombi(subs, packet)
+      broker.persistence.outgoingEnqueueCombi(onePerClient(subs), packet)
         .then(() => complete(null), complete)
     }
   }
+}
+
+// a client gets one delivery however many of its filters match, so it needs one stored copy
+function onePerClient (subs) {
+  const seen = new Set()
+  return subs.filter(({ clientId }) => {
+    if (seen.has(clientId)) return false
+    seen.add(clientId)
+    return true
+  })
 }
 
 // + is 43

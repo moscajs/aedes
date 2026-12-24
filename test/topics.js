@@ -4,11 +4,13 @@ import { once } from 'node:events'
 import {
   brokerPublish,
   checkNoPacket,
+  connect,
   createAndConnect,
   createPubSub,
   delay,
   nextPacket,
   nextPacketWithTimeOut,
+  setup,
   subscribe,
   subscribeMultiple,
 } from './helper.js'
@@ -405,6 +407,167 @@ test('messages published back to back on overlapped QoS 0 and QoS 1 filters all 
     s.inStream.write({ cmd: 'puback', messageId: packet.messageId })
   }
   await checkNoPacket(t, s, 20)
+})
+
+// a stored copy has no message id until it is sent, so clearing one by id must not hit another waiting message (#543)
+for (const subs of [
+  [['#', 1], ['hello/world', 1]],
+  [['#', 0], ['hello/+', 1], ['hello/world', 1]],
+  [['hello/world', 1], ['#', 2]]
+]) {
+  for (const qos of [1, 2]) {
+    const filters = subs.map(([topic, granted]) => `${topic} QoS ${granted}`).join(' + ')
+    test(`QoS ${qos} messages published back to back on ${filters} all reach a persistent client once`, async (t) => {
+      const s = await createAndConnect(t, { connect: { clean: false } })
+      s.broker.on('clientError', (client, err) => t.assert.fail(err))
+      for (const [topic, granted] of subs) {
+        await subscribe(t, s, topic, granted)
+      }
+
+      const payloads = ['1', '2', '3']
+      await Promise.all(payloads.map(payload => brokerPublish(s, { topic: 'hello/world', payload, qos })))
+      const packets = []
+      for (const payload of payloads) {
+        const packet = await nextPacketWithTimeOut(s, 500)
+        t.assert.equal(packet?.payload?.toString(), payload)
+        packets.push(packet)
+      }
+      for (const packet of packets) {
+        const { messageId } = packet
+        if (packet.qos === 1) {
+          s.inStream.write({ cmd: 'puback', messageId })
+        } else {
+          s.inStream.write({ cmd: 'pubrec', messageId })
+          t.assert.equal((await nextPacketWithTimeOut(s, 500))?.cmd, 'pubrel')
+          s.inStream.write({ cmd: 'pubcomp', messageId })
+        }
+      }
+      await checkNoPacket(t, s, 20)
+      const queued = await s.broker.persistence.outgoingStream(s.client).toArray()
+      t.assert.equal(queued.length, 0, 'nothing left in the outgoing queue')
+    })
+  }
+}
+
+test('a message authorizeForward refuses does not clear another one waiting to be sent', async (t) => {
+  const s = await createAndConnect(t, {
+    connect: { clean: false },
+    broker: { authorizeForward: (client, packet) => packet.payload.toString() === 'refused' ? null : packet }
+  })
+  s.broker.on('clientError', (client, err) => t.assert.fail(err))
+  await subscribe(t, s, '#', 1)
+  await subscribe(t, s, 'hello/world', 1)
+
+  await Promise.all(['1', 'refused', '2'].map(payload => brokerPublish(s, { topic: 'hello/world', payload, qos: 1 })))
+  for (const payload of ['1', '2']) {
+    const packet = await nextPacketWithTimeOut(s, 500)
+    t.assert.equal(packet?.payload?.toString(), payload)
+    s.inStream.write({ cmd: 'puback', messageId: packet.messageId })
+  }
+  await checkNoPacket(t, s, 20)
+  const queued = await s.broker.persistence.outgoingStream(s.client).toArray()
+  t.assert.equal(queued.length, 0, 'nothing left in the outgoing queue')
+})
+
+test('a message for an offline client with overlapped filters is queued once', async (t) => {
+  const s = await createAndConnect(t, { connect: { clean: false } })
+  await subscribe(t, s, '#', 1)
+  await subscribe(t, s, 'hello/world', 1)
+  const { client } = s
+  s.inStream.end()
+  await once(s.broker, 'clientDisconnect')
+
+  await brokerPublish(s, { topic: 'hello/world', payload: 'x', qos: 1 })
+  const queued = await s.broker.persistence.outgoingStream(client).toArray()
+  t.assert.deepEqual(queued.map(({ payload, qos }) => [payload.toString(), qos]), [['x', 1]])
+})
+
+function countStoreChanges (persistence) {
+  const calls = { outgoingUpdate: 0, outgoingClearMessageId: 0 }
+  for (const name in calls) {
+    const method = persistence[name]
+    persistence[name] = function (...args) {
+      calls[name]++
+      return method.apply(this, args)
+    }
+  }
+  return calls
+}
+
+test('a message authorizeForward refuses while the connection closes stays stored', async (t) => {
+  const s = await createAndConnect(t, {
+    connect: { clean: false },
+    broker: { authorizeForward: () => null }
+  })
+  const { broker, client } = s
+  await subscribe(t, s, '#', 1)
+  const { persistence } = broker
+  const calls = countStoreChanges(persistence)
+  const enqueue = persistence.outgoingEnqueueCombi
+  persistence.outgoingEnqueueCombi = async function (...args) {
+    await enqueue.apply(this, args)
+    client.close()
+  }
+  await brokerPublish(s, { topic: 'hello/world', payload: 'x', qos: 1 })
+  await delay(20)
+  t.assert.deepEqual(calls, { outgoingUpdate: 0, outgoingClearMessageId: 0 })
+  t.assert.equal((await persistence.outgoingStream(client).toArray()).length, 1)
+})
+
+for (const [name, clean, retain] of [
+  ['a clean client', true, false],
+  ['a retained message sent on subscribe', false, true]
+]) {
+  test(`nothing is cleared when authorizeForward refuses a message with no stored copy: ${name}`, async (t) => {
+    let refused = 0
+    const s = await createAndConnect(t, {
+      connect: { clean },
+      broker: { authorizeForward: () => { refused++ } }
+    })
+    const calls = countStoreChanges(s.broker.persistence)
+    const message = { topic: 'hello/world', payload: 'x', qos: 1, retain }
+    if (retain) await brokerPublish(s, message)
+    await subscribe(t, s, '#', 1)
+    if (!retain) await brokerPublish(s, message)
+    await delay(20)
+    t.assert.equal(refused, 1)
+    t.assert.deepEqual(calls, { outgoingUpdate: 0, outgoingClearMessageId: 0 })
+  })
+}
+
+test('a message authorizeForward refuses while the queue is sent on connect is cleared once', async (t) => {
+  const s = await createAndConnect(t, {
+    connect: { clean: false },
+    broker: { authorizeForward: () => null }
+  })
+  const { broker, client } = s
+  broker.on('clientError', (client, err) => t.assert.fail(err))
+  await subscribe(t, s, '#', 1)
+  s.inStream.end()
+  await once(broker, 'clientDisconnect')
+
+  const { persistence } = broker
+  const { outgoingStream, outgoingClearMessageId } = persistence
+  let clears = 0
+  persistence.outgoingClearMessageId = async function (...args) {
+    clears++
+    await delay(10) // so the queue is read before the copy is gone
+    return outgoingClearMessageId.apply(this, args)
+  }
+  // the message is stored and delivered live before the queue is read
+  persistence.outgoingStream = function (client) {
+    return Readable.from((async function * () {
+      await brokerPublish(s, { topic: 'hello/world', payload: 'x', qos: 1 })
+      yield * outgoingStream.call(persistence, client)
+    })())
+  }
+  const reconnected = setup(broker)
+  const ready = once(broker, 'clientReady')
+  await connect(reconnected, { connect: { clean: false, clientId: client.id } })
+  await ready
+  await delay(20)
+  t.assert.equal(clears, 1)
+  t.assert.equal((await outgoingStream.call(persistence, client).toArray()).length, 0)
 })
 
 test('a QoS 0 subscription that leaves the message to another one calls back asynchronously', async (t) => {
