@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { once } from 'node:events'
 import {
@@ -9,8 +10,9 @@ import {
   nextPacket,
   nextPacketWithTimeOut,
   subscribe,
+  subscribeMultiple,
 } from './helper.js'
-import { cappedQoS, topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
+import { cappedQoS, grantedQoS, topicLevelCount, topicMatches, validateTopic } from '../lib/utils.js'
 
 test('validation of `null` topic', (t) => {
   // issue #780
@@ -650,4 +652,97 @@ test('over-limit QoS 2 PUBLISH is rejected without sending PUBREC', async (t) =>
   const [, err] = await once(s.broker, 'clientError')
   t.assert.equal(err.message, 'topic has too many levels', 'raise an error')
   await checkNoPacket(t, s) // rejected before the PUBREC is written
+})
+
+// counts how often all the subscriptions of a client are read
+function countScans (client) {
+  const scans = { count: 0 }
+  client.subscriptions = new Proxy(client.subscriptions, {
+    ownKeys (target) {
+      scans.count++
+      return Reflect.ownKeys(target)
+    }
+  })
+  return scans
+}
+
+for (const { clean, qos } of [{ clean: true, qos: 1 }, { clean: false, qos: 1 }, { clean: false, qos: 0 }]) {
+  test(`a message matching several QoS ${qos} filters reads the subscriptions once (clean=${clean})`, async (t) => {
+    const s = await createAndConnect(t, { connect: { clean, clientId: 'abcde' } })
+    const filters = ['a/b/c', '+/b/c', 'a/+/c', 'a/b/+', 'a/#', '#']
+    await subscribeMultiple(t, s, filters.map(topic => ({ topic, qos })), filters.map(() => qos))
+
+    const scans = countScans(s.client)
+    for (const payload of ['first', 'second']) {
+      scans.count = 0
+      await brokerPublish(s, { topic: 'a/b/c', payload, qos: 2 })
+      const packet = await nextPacketWithTimeOut(s, 1000)
+      t.assert.equal(packet.payload.toString(), payload)
+      t.assert.equal(packet.qos, qos)
+      t.assert.equal(scans.count, 1)
+    }
+  })
+}
+
+test('the granted QoS is worked out again for each message', async (t) => {
+  const s = await createAndConnect(t)
+  await subscribeMultiple(t, s, [{ topic: 'a/+', qos: 1 }, { topic: 'b/+', qos: 2 }], [1, 2])
+
+  const publishAndGetQoS = async (topic) => {
+    await brokerPublish(s, { topic, payload: 'x', qos: 2 })
+    return (await nextPacketWithTimeOut(s, 1000)).qos
+  }
+
+  t.assert.equal(await publishAndGetQoS('a/x'), 1)
+  t.assert.equal(await publishAndGetQoS('b/x'), 2)
+  await subscribe(t, s, 'a/+', 2)
+  t.assert.equal(await publishAndGetQoS('a/x'), 2)
+})
+
+test('retained messages sent on subscribe do not read the other subscriptions', async (t) => {
+  const s = await createAndConnect(t)
+  for (const topic of ['a/b', 'a/c']) {
+    await brokerPublish(s, { topic, payload: 'x', qos: 2, retain: true })
+  }
+  await subscribe(t, s, 'other', 2)
+
+  const scans = countScans(s.client)
+  await subscribe(t, s, 'a/+', 1)
+  for (let i = 0; i < 2; i++) {
+    const packet = await nextPacketWithTimeOut(s, 1000)
+    t.assert.equal(packet.retain, true)
+    t.assert.equal(packet.qos, 1)
+  }
+  t.assert.equal(scans.count, 0)
+})
+
+for (const [lowest, comparesFilters] of [[1, false], [0, true]]) {
+  test(`retained messages are ${comparesFilters ? '' : 'not '}compared with each filter when the lowest granted QoS is ${lowest}`, async (t) => {
+    const s = await createAndConnect(t)
+    // a fixed stream, so that the store does no matching of its own
+    t.mock.method(s.broker.persistence, 'createRetainedStreamCombi', () =>
+      Readable.from([{ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos: 1, retain: true }]))
+    const others = Array.from({ length: 20 }, (_, i) => ({ topic: `other/${i}`, qos: lowest }))
+
+    // topicMatches splits the topic for each filter it compares
+    const split = t.mock.method(String.prototype, 'split')
+    await subscribeMultiple(t, s, [...others, { topic: 'a/+', qos: 1 }], [...others.map(() => lowest), 1])
+    const packet = await nextPacketWithTimeOut(s, 1000)
+    const comparisons = split.mock.calls.filter(call => String(call.this) === 'a/b').length
+    split.mock.restore()
+
+    t.assert.equal(packet.qos, 1)
+    t.assert.equal(comparisons, comparesFilters ? others.length + 1 : 0)
+  })
+}
+
+test('grantedQoS keeps the answer for one message only', (t) => {
+  const packet = { brokerId: 'A', brokerCounter: 1, topic: 'a', qos: 2 }
+  for (const other of [{ brokerId: 'B' }, { brokerCounter: 2 }, { topic: 'b' }]) {
+    const client = { id: 'abcde', subscriptions: { '#': { qos: 1 } }, _lastGrant: {} }
+    t.assert.equal(grantedQoS(client, packet), 1)
+    client.subscriptions['#'].qos = 2
+    t.assert.equal(grantedQoS(client, packet), 1, 'kept for the same message')
+    t.assert.equal(grantedQoS(client, { ...packet, ...other }), 2, `worked out again for ${JSON.stringify(other)}`)
+  }
 })

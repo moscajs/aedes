@@ -8,6 +8,7 @@ import {
   createPubSub,
   delay,
   nextPacket,
+  nextPacketWithTimeOut,
   publish,
   setup,
   subscribe,
@@ -271,6 +272,34 @@ test('retained lookup uses a topic rewritten by authorizeSubscribe returning a n
   t.assert.equal(retained.retain, true)
 
   await checkNoPacket(t, subscriber, 20)
+})
+
+for (const [requested, authorized, sent] of [[2, 1, 1], [2, 0, 0], [2, undefined, 0], [0, 2, 0]]) {
+  test(`a retained message is sent at QoS ${sent} when authorizeSubscribe changes QoS ${requested} to ${authorized}`, async (t) => {
+    const { broker, publisher, subscriber } = await createPubSub(t)
+    broker.authorizeSubscribe = (client, sub, cb) => cb(null, { ...sub, qos: authorized })
+    await brokerPublish(publisher, { topic: 'a/b', payload: 'x', qos: 2, retain: true })
+
+    await subscribe(t, subscriber, 'a/+', requested)
+    const packet = await nextPacketWithTimeOut(subscriber, 1000)
+    t.assert.equal(packet.retain, true)
+    t.assert.equal(packet.qos, sent)
+  })
+}
+
+test('a retained message uses the QoS of the live subscription when two filters are rewritten to one', async (t) => {
+  const { broker, publisher, subscriber } = await createPubSub(t)
+  // the second filter is answered first, so the first one becomes the live subscription
+  broker.authorizeSubscribe = (client, sub, cb) => {
+    const answer = () => cb(null, { ...sub, topic: 'a/+' })
+    sub.topic === 'x' ? setImmediate(answer) : answer()
+  }
+  await brokerPublish(publisher, { topic: 'a/b', payload: 'x', qos: 2, retain: true })
+
+  await subscribeMultiple(t, subscriber, [{ topic: 'x', qos: 0 }, { topic: 'y', qos: 2 }], [0, 2])
+  t.assert.equal(subscriber.client.subscriptions['a/+'].qos, 0)
+  const packet = await nextPacketWithTimeOut(subscriber, 1000)
+  t.assert.equal(packet.qos, 0)
 })
 
 test('filters rewritten to the same topic deliver its retained message once', async (t) => {
