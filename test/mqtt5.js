@@ -1243,13 +1243,39 @@ test('MQTT 5.0 imposes Server Keep Alive when the client exceeds the broker limi
   t.assert.equal(connack.properties?.serverKeepAlive, 30)
 })
 
-test('MQTT 5.0 DISCONNECT with will (reasonCode 0x04) publishes the will', async (t) => {
-  t.plan(1)
-  const { connect } = await createServerAndConnect(t)
+// 0x04 = Disconnect with Will Message, 0x80 = Unspecified error
+for (const reasonCode of [0x04, 0x80]) {
+  test(`MQTT 5.0 DISCONNECT with reason code 0x${reasonCode.toString(16).padStart(2, '0')} publishes the will`, async (t) => {
+    t.plan(1)
+    const { connect } = await createServerAndConnect(t)
 
-  const sub = connect({ clientId: 'will-sub' })
-  await once(sub, 'connect')
-  await sub.subscribeAsync('will/topic')
+    const sub = connect({ clientId: 'will-sub' })
+    await once(sub, 'connect')
+    await sub.subscribeAsync('will/topic')
+
+    const willClient = connect({
+      clientId: 'will-client',
+      will: {
+        topic: 'will/topic',
+        payload: 'goodbye',
+        qos: 0,
+        retain: false
+      }
+    })
+    await once(willClient, 'connect')
+
+    const message = once(sub, 'message')
+    // [MQTT-3.1.2-10] only a Normal disconnection (0x00) discards the will
+    willClient.end(false, { reasonCode })
+
+    const [topic, payload] = await message
+    t.assert.equal(payload.toString(), 'goodbye', `will published on ${topic}`)
+  })
+}
+
+test('MQTT 5.0 DISCONNECT with reason code 0x00 does not publish the will', async (t) => {
+  t.plan(1)
+  const { broker, connect } = await createServerAndConnect(t)
 
   const willClient = connect({
     clientId: 'will-client',
@@ -1262,12 +1288,14 @@ test('MQTT 5.0 DISCONNECT with will (reasonCode 0x04) publishes the will', async
   })
   await once(willClient, 'connect')
 
-  const message = once(sub, 'message')
-  // reasonCode 0x04 = "Disconnect with Will Message"
-  willClient.end(false, { reasonCode: 0x04 })
+  let willPublished = false
+  broker.on('publish', (packet) => {
+    if (packet.topic === 'will/topic') willPublished = true
+  })
 
-  const [topic, payload] = await message
-  t.assert.equal(payload.toString(), 'goodbye', `will published on ${topic}`)
+  willClient.end(false, { reasonCode: 0x00 })
+  await once(broker, 'clientDisconnect')
+  t.assert.equal(willPublished, false, 'will discarded on normal disconnection')
 })
 
 test('MQTT 5.0 publish with an out-of-range topic alias is rejected with DISCONNECT 0x94', async (t) => {
