@@ -233,6 +233,33 @@ test('MQTT 5.0 subscription identifier survives a non-clean reconnect', async (t
   t.assert.equal(packet.properties?.subscriptionIdentifier, 7)
 })
 
+test('MQTT 5.0 a subscription restored with a null identifier delivers messages without one', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t)
+  // a store that encodes subscriptions with msgpack returns null for a missing identifier
+  const subscriptionsByClient = broker.persistence.subscriptionsByClient.bind(broker.persistence)
+  broker.persistence.subscriptionsByClient = async client =>
+    (await subscriptionsByClient(client)).map(sub => ({ ...sub, subscriptionIdentifier: sub.subscriptionIdentifier ?? null }))
+  const connect = { cmd: 'connect', protocolVersion: 5, clientId: 'si-null', clean: false, keepalive: 0, properties: { sessionExpiryInterval: 60 } }
+
+  const first = rawClient(t, port)
+  first.send(connect)
+  await first.next()
+  first.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'si/null', qos: 1 }] })
+  await first.next()
+  first.send({ cmd: 'disconnect' })
+  await first.closed
+
+  const second = rawClient(t, port)
+  second.send(connect)
+  t.assert.equal((await second.next()).sessionPresent, true)
+  // QoS 0: a stored copy would arrive without going through the subscription
+  broker.publish({ topic: 'si/null', payload: Buffer.from('x'), qos: 0 }, () => {})
+  const packet = await Promise.race([second.next(), second.closed])
+  t.assert.equal(packet.cmd, 'publish')
+  t.assert.equal(packet.properties?.subscriptionIdentifier, undefined)
+})
+
 test('MQTT 5.0 session is resumed within the expiry window', async (t) => {
   t.plan(3)
   const { connect } = await createServerAndConnect(t)
