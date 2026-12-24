@@ -2,11 +2,10 @@ import { test } from 'node:test'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createServer, createConnection } from 'node:net'
-import { promisify } from 'node:util'
 import mqtt from 'mqtt'
 import { generate, parser as createParser } from 'mqtt-packet'
 import { Aedes } from '../aedes.js'
-import { dropAndHoldClose } from './helper.js'
+import { brokerPublish, dropAndHoldClose } from './helper.js'
 
 // Spin up a real TCP server backed by aedes and return a helper to connect
 // MQTT 5.0 clients to it. Exercises the full wire protocol (properties,
@@ -2556,11 +2555,11 @@ const nlAndNormal = [{ topic: '#', qos: 1, nl: true }, { topic: 'a/b', qos: 1 }]
 const published = (broker) => new Promise(resolve => broker.on('publish', p => p.topic === 'a/b' && resolve()))
 
 // aedes-persistence-level may return a single entry for overlapping filters
-function returnOnlyNoLocal (persistence, before = () => {}) {
+function returnOnlyNoLocal (persistence, afterQuery = () => {}) {
   const { subscriptionsByTopic } = persistence
   persistence.subscriptionsByTopic = async function (topic) {
     const subs = await subscriptionsByTopic.call(this, topic)
-    if (topic === 'a/b') before()
+    if (topic === 'a/b') afterQuery()
     return subs.filter(sub => sub.nl)
   }
 }
@@ -2603,10 +2602,10 @@ for (const [name, subscriptions, copies] of [
   })
 }
 
-test('MQTT 5.0 a no-local filter still gets the messages of other clients', { timeout: 5000 }, async (t) => {
+test('MQTT 5.0 an offline client with a no-local filter gets the messages of other clients, not its own', { timeout: 5000 }, async (t) => {
   const { broker, port } = await createServerAndConnect(t)
   const { c, stored, queued } = await connectNoLocal(t, broker, port, nlAndNormal.slice(0, 1))
-  const publish = (payload, clientId) => promisify(broker.publish).call(broker, { topic: 'a/b', payload, qos: 1, clientId })
+  const publish = (payload, clientId) => brokerPublish({ broker }, { topic: 'a/b', payload, qos: 1, clientId })
   await publish('live', 'other')
   const packet = await c.next()
   t.assert.equal(packet.payload.toString(), 'live')
@@ -2618,7 +2617,21 @@ test('MQTT 5.0 a no-local filter still gets the messages of other clients', { ti
   // like the will of a client whose broker died
   await publish('own', 'nl-own')
   t.assert.equal(stored.length, 2)
-  t.assert.deepEqual((await queued()).map(p => p.payload.toString()).slice(-1), ['offline'])
+  await eventually(async () => {
+    t.assert.deepEqual((await queued()).map(p => p.payload.toString()), ['offline'])
+  })
+})
+
+test('MQTT 5.0 a will is still published when the no-local lookup fails', { timeout: 5000 }, async (t) => {
+  const { broker, port } = await createServerAndConnect(t)
+  broker.on('error', err => t.assert.fail(err))
+  const will = { topic: 'a/b', payload: Buffer.from('will'), qos: 1, retain: false }
+  const { c, stored } = await connectNoLocal(t, broker, port, nlAndNormal.slice(0, 1), { will })
+  broker.persistence.subscriptionsByClient = async () => { throw new Error('lookup failed') }
+  const done = published(broker)
+  c.raw.destroy()
+  await done
+  t.assert.equal(stored.length, 1, 'the copy is kept')
 })
 
 test('MQTT 5.0 an own publish that is not sent does not affect other messages of the client', { timeout: 5000 }, async (t) => {

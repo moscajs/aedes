@@ -617,19 +617,18 @@ function enqueueOffline (packet, done) {
     .then(subs => enqueuer.done(null, subs), enqueuer.done)
 }
 
-// [MQTT-3.8.3-3] a no-local filter delivers nothing to the publisher, so it needs no stored copy.
-// All its subscriptions are checked: aedes-persistence-level may return a single entry, with another
-// filter's options, for overlapping filters
+// [MQTT-3.8.3-3] `subs` is not enough to decide: aedes-persistence-level may return only one of a client's overlapping filters
 function dropOwnNoLocal (broker, subs, publisherId, topic) {
   const isOwnNoLocal = ({ clientId, nl }) => nl && clientId === publisherId
   if (!subs.some(isOwnNoLocal)) return subs
 
-  const drop = own => queuesOwnPublish(own, topic) ? subs : subs.filter(sub => !isOwnNoLocal(sub))
+  const dropUnlessQueued = publisherSubs => queuesOwnPublish(publisherSubs, topic) ? subs : subs.filter(sub => !isOwnNoLocal(sub))
   const client = broker.clients[publisherId]
-  if (client?.connected && !client.closed) return drop(client.subscriptions)
+  if (client?.connected && !client.closed) return dropUnlessQueued(client.subscriptions)
   // close() has emptied client.subscriptions, e.g. for a will
   return broker.persistence.subscriptionsByClient({ id: publisherId })
-    .then(own => drop(Object.fromEntries(own.map(sub => [sub.topic, sub]))))
+    // a failed lookup must not hold back the message: keep the copy
+    .then(list => dropUnlessQueued(Object.fromEntries(list.map(sub => [sub.topic, sub]))), () => subs)
 }
 
 class DoEnqueues {
