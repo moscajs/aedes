@@ -5,7 +5,7 @@ import Packet from 'aedes-packet'
 import memory from 'aedes-persistence'
 import mqemitter from 'mqemitter'
 import Client from './lib/client.js'
-import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, validateTopicName, cleanIncoming, willToPublish } from './lib/utils.js'
+import { $SYS_PREFIX, batch, noop, runSeries, armLongTimer, topicLevelCount, validateTopicName, cleanIncoming, willToPublish, queuesOwnPublish } from './lib/utils.js'
 import { SESSION_NEVER_EXPIRES, RECEIVE_MAXIMUM_DEFAULT, ReasonCodes } from './lib/constants.js'
 import pkg from './package.json' with { type: 'json' }
 
@@ -610,8 +610,25 @@ function enqueueOffline (packet, done) {
   enqueuer.packet = packet
   enqueuer.topic = packet.topic
   enqueuer.broker = this.broker
+  // emitPacket sets packet.clientId later
+  const publisherId = this.client ? this.client.id : packet.clientId
   this.broker.persistence.subscriptionsByTopic(packet.topic)
+    .then(subs => dropOwnNoLocal(this.broker, subs, publisherId, packet.topic))
     .then(subs => enqueuer.done(null, subs), enqueuer.done)
+}
+
+// [MQTT-3.8.3-3] `subs` is not enough to decide: aedes-persistence-level may return only one of a client's overlapping filters
+function dropOwnNoLocal (broker, subs, publisherId, topic) {
+  const isOwnNoLocal = ({ clientId, nl }) => nl && clientId === publisherId
+  if (!subs.some(isOwnNoLocal)) return subs
+
+  const dropUnlessQueued = publisherSubs => queuesOwnPublish(publisherSubs, topic) ? subs : subs.filter(sub => !isOwnNoLocal(sub))
+  const client = broker.clients[publisherId]
+  if (client?.connected && !client.closed) return dropUnlessQueued(client.subscriptions)
+  // close() has emptied client.subscriptions, e.g. for a will
+  return broker.persistence.subscriptionsByClient({ id: publisherId })
+    // a failed lookup must not hold back the message: keep the copy
+    .then(list => dropUnlessQueued(Object.fromEntries(list.map(sub => [sub.topic, sub]))), () => subs)
 }
 
 class DoEnqueues {
