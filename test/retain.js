@@ -8,6 +8,7 @@ import {
   createPubSub,
   delay,
   nextPacket,
+  nextPacketWithTimeOut,
   publish,
   setup,
   subscribe,
@@ -272,6 +273,19 @@ test('retained lookup uses a topic rewritten by authorizeSubscribe returning a n
 
   await checkNoPacket(t, subscriber, 20)
 })
+
+for (const qos of [0, 1]) {
+  test(`a retained message is sent at QoS ${qos} when authorizeSubscribe lowers the QoS to ${qos}`, async (t) => {
+    const { broker, publisher, subscriber } = await createPubSub(t)
+    broker.authorizeSubscribe = (client, sub, cb) => cb(null, { ...sub, qos })
+    await brokerPublish(publisher, { topic: 'a/b', payload: 'x', qos: 2, retain: true })
+
+    await subscribe(t, subscriber, 'a/+', 2)
+    const packet = await nextPacketWithTimeOut(subscriber, 1000)
+    t.assert.equal(packet.retain, true)
+    t.assert.equal(packet.qos, qos)
+  })
+}
 
 test('filters rewritten to the same topic deliver its retained message once', async (t) => {
   const { broker, publisher, subscriber } = await createPubSub(t)

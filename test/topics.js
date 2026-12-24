@@ -675,7 +675,7 @@ for (const { clean, qos } of [{ clean: true, qos: 1 }, { clean: false, qos: 1 },
     for (const payload of ['first', 'second']) {
       scans.count = 0
       await brokerPublish(s, { topic: 'a/b/c', payload, qos: 2 })
-      const packet = await nextPacket(s)
+      const packet = await nextPacketWithTimeOut(s, 1000)
       t.assert.equal(packet.payload.toString(), payload)
       t.assert.equal(packet.qos, qos)
       t.assert.equal(scans.count, 1)
@@ -689,7 +689,7 @@ test('the granted QoS is worked out again for each message', async (t) => {
 
   const publishAndGetQoS = async (topic) => {
     await brokerPublish(s, { topic, payload: 'x', qos: 2 })
-    return (await nextPacket(s)).qos
+    return (await nextPacketWithTimeOut(s, 1000)).qos
   }
 
   t.assert.equal(await publishAndGetQoS('a/x'), 1)
@@ -708,7 +708,7 @@ test('retained messages sent on subscribe do not read the other subscriptions', 
   const scans = countScans(s.client)
   await subscribe(t, s, 'a/+', 1)
   for (let i = 0; i < 2; i++) {
-    const packet = await nextPacket(s)
+    const packet = await nextPacketWithTimeOut(s, 1000)
     t.assert.equal(packet.retain, true)
     t.assert.equal(packet.qos, 1)
   }
@@ -716,11 +716,9 @@ test('retained messages sent on subscribe do not read the other subscriptions', 
 })
 
 test('grantedQoS keeps the answer for one message only', (t) => {
-  const client = { id: 'abcde', subscriptions: { '#': { qos: 1 } }, _lastGrant: {} }
   const packet = { brokerId: 'A', brokerCounter: 1, topic: 'a', qos: 2 }
-  t.assert.equal(grantedQoS(client, packet), 1)
   for (const other of [{ brokerId: 'B' }, { brokerCounter: 2 }, { topic: 'b' }]) {
-    client.subscriptions['#'].qos = 1
+    const client = { id: 'abcde', subscriptions: { '#': { qos: 1 } }, _lastGrant: {} }
     t.assert.equal(grantedQoS(client, packet), 1)
     client.subscriptions['#'].qos = 2
     t.assert.equal(grantedQoS(client, packet), 1, 'kept for the same message')
