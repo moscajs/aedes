@@ -631,6 +631,8 @@ class DoEnqueues {
         // is this really recoverable?
         // let's just error the whole aedes
         // https://nodejs.org/api/events.html#events_error_events
+        // finish the publish first: emit throws when nobody listens for 'error'
+        that.complete(err)
         broker.emit('error', err)
         return
       }
