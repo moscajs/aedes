@@ -350,6 +350,8 @@ export class Aedes extends EventEmitter {
       // over) before closing it. Mark the id as in-flight so the old client's
       // close doesn't expire/wipe the session this connection is resuming.
       this._takingOver.add(client.id)
+      // Clean Start ends the old session, so its close sends the delayed will now
+      if (client._cleanStart) this.clients[client.id]._sessionEndedByCleanStart = true
       this.clients[client.id].disconnect({ reasonCode: ReasonCodes.SESSION_TAKEN_OVER }, function closeClient () {
         that._finishRegisterClient(client)
       })
@@ -360,13 +362,17 @@ export class Aedes extends EventEmitter {
 
   _finishRegisterClient (client) {
     // Reconnecting before the session expires cancels the pending expiry and
-    // any delayed will (the session continues, so the will is not sent).
+    // any delayed will: a resumed session continues, so its will is not sent.
     this._takingOver.delete(client.id)
     this.clearSessionExpiry(client.id)
+    // Clean Start ends the previous session, so its delayed will is sent now (§3.1.3.2.2)
+    const endedWillTimer = client._cleanStart ? this.delayedWills.get(client.id) : undefined
     this.clearDelayedWill(client.id)
     this.connectedClients++
     this.clients[client.id] = client
     client._registered = true
+    // this client's storeWill already replaced the old will, so the cleanup must keep it
+    if (endedWillTimer) endedWillTimer.onFire(true)
     this.emit('client', client)
     this.publish({
       topic: $SYS_PREFIX + this.id + '/new/clients',
@@ -507,8 +513,8 @@ export class Aedes extends EventEmitter {
       return
     }
     const that = this
-    this._armIdTimer(this.delayedWills, client.id, delaySeconds * 1000, function fireWill () {
-      that.publishWill(client, will)
+    this._armIdTimer(this.delayedWills, client.id, delaySeconds * 1000, function fireWill (keepStored) {
+      that.publishWill(client, will, keepStored)
     })
   }
 
@@ -524,6 +530,7 @@ export class Aedes extends EventEmitter {
       if (that.clients[id]) return
       onFire()
     })
+    timer.onFire = onFire
     map.set(id, timer)
   }
 
@@ -546,8 +553,9 @@ export class Aedes extends EventEmitter {
     return (holder !== undefined && holder !== client) || this._takingOver.has(client.id)
   }
 
-  // Authorize and publish a client's will, then remove it from persistence.
-  publishWill (client, will) {
+  // Authorize and publish a client's will, then remove it from persistence
+  // unless `keepStored`: a superseded client's stored will belongs to the newer connection.
+  publishWill (client, will, keepStored = false) {
     const that = this
     this.authorizePublish(client, will, function (err) {
       if (err) { return cleanup() }
@@ -555,7 +563,7 @@ export class Aedes extends EventEmitter {
     })
     function cleanup () {
       // checked now, not at close: a newer connection may have stored its own will meanwhile
-      if (that._idHeldByOther(client)) return
+      if (keepStored || that._idHeldByOther(client)) return
       that.persistence.delWill({ id: client.id, brokerId: that.id })
         .then(noop, (err) => that.emit('error', err))
     }
