@@ -2045,6 +2045,26 @@ test('MQTT 5.0 a violation after a server DISCONNECT closes without a second rep
   t.assert.ok(client._rejecting, 'reading stopped')
 })
 
+test('MQTT 5.0 a second server DISCONNECT keeps the reason code that was sent', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t)
+  const c = rawClient(t, port)
+  const ready = once(broker, 'clientReady')
+  c.send({ cmd: 'connect', protocolVersion: 5, clientId: 'two-disc', keepalive: 0 })
+  await c.next()
+  const [client] = await ready
+  const disconnected = once(broker, 'clientDisconnect')
+  // e.g. Receive Maximum exceeded, then a takeover before the close runs
+  client.disconnect({ reasonCode: 0x93 })
+  client.disconnect({ reasonCode: 0x8E })
+  const packet = await c.next()
+  const [reported] = await disconnected
+  await c.closed
+  t.assert.equal(packet.reasonCode, 0x93, 'the first DISCONNECT is the one on the wire')
+  t.assert.equal(c.seen.filter(p => p.cmd === 'disconnect').length, 1, 'only one DISCONNECT sent')
+  t.assert.equal(reported.disconnectReasonCode, 0x93, 'clientDisconnect reports the code that was sent')
+})
+
 test('MQTT 5.0 CONNECT with an invalid will topic is rejected with 0x90 [MQTT-4.7.1-1]', async (t) => {
   t.plan(4)
   const { broker, port } = await createServerAndConnect(t)
