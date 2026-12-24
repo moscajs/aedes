@@ -405,7 +405,8 @@ test('authorize subscribe multiple same topics with same qos', async (t) => {
     cb(null, sub)
   }
 
-  await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'hello', qos: 0 }], [0])
+  // one return code per filter, both granted [#1182]
+  await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'hello', qos: 0 }], [0, 0])
 })
 
 test('authorize subscribe multiple same topics with different qos', async (t) => {
@@ -421,7 +422,8 @@ test('authorize subscribe multiple same topics with different qos', async (t) =>
     cb(null, sub)
   }
 
-  await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'hello', qos: 1 }], [1])
+  // one return code per filter: each position capped by its own requested qos [#1182]
+  await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'hello', qos: 1 }], [0, 1])
 })
 
 test('authorize subscribe multiple different topics', async (t) => {
@@ -446,6 +448,83 @@ test('authorize subscribe multiple different topics', async (t) => {
   }
 
   await subscribeMultiple(t, s, [{ topic: 'hello', qos: 0 }, { topic: 'foo', qos: 0 }], [0, 0])
+})
+
+// [#1182] The SUBACK uses the original requests even when the hook changes both fields.
+test('authorize subscribe rewrites a repeated topic and QoS in place', async (t) => {
+  t.plan(6)
+
+  const s = await createAndConnect(t)
+
+  s.broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic === 'bbb') {
+      sub.topic = 'foo'
+      sub.qos = 1
+    }
+    cb(null, sub)
+  }
+
+  await subscribeMultiple(t, s, [{ topic: 'bbb', qos: 1 }, { topic: 'bbb', qos: 2 }], [1, 2])
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['foo'], 'installed once, under the rewritten topic')
+  t.assert.equal(s.client.subscriptions.foo.qos, 1)
+
+  s.inStream.write({ cmd: 'pingreq' })
+  const packet = await nextPacket(s)
+  t.assert.equal(packet.cmd, 'pingresp', 'the connection is still up')
+})
+
+test('authorize subscribe rewrite of a repeated topic keeps a sibling filter aligned', async (t) => {
+  t.plan(7)
+
+  const s = await createAndConnect(t)
+
+  s.broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic === 'bbb') {
+      sub.topic = 'foo'
+      sub.qos = 1
+    }
+    cb(null, sub)
+  }
+
+  await subscribeMultiple(t, s, [
+    { topic: 'bbb', qos: 1 },
+    { topic: 'other', qos: 0 },
+    { topic: 'other', qos: 0 }
+  ], [1, 0, 0])
+  t.assert.deepEqual(Object.keys(s.client.subscriptions).sort(), ['foo', 'other'])
+  t.assert.equal(s.client.subscriptions.foo.qos, 1)
+  t.assert.equal(s.client.subscriptions.other.qos, 0)
+
+  s.inStream.write({ cmd: 'pingreq' })
+  const packet = await nextPacket(s)
+  t.assert.equal(packet.cmd, 'pingresp', 'the connection is still up')
+})
+
+test('authorize subscribe rewrite onto a filter refused in the same packet', async (t) => {
+  t.plan(6)
+
+  const s = await createAndConnect(t)
+
+  s.broker.authorizeSubscribe = (client, sub, cb) => {
+    if (sub.topic === 'foo') {
+      return cb(null, null)
+    }
+    sub.topic = 'foo'
+    sub.qos = 1
+    cb(null, sub)
+  }
+
+  await subscribeMultiple(t, s, [
+    { topic: 'bbb', qos: 1 },
+    { topic: 'foo', qos: 0 },
+    { topic: 'foo', qos: 0 }
+  ], [1, 128, 128])
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['foo'])
+  t.assert.equal(s.client.subscriptions.foo.qos, 1)
+
+  s.inStream.write({ cmd: 'pingreq' })
+  const packet = await nextPacket(s)
+  t.assert.equal(packet.cmd, 'pingresp', 'the connection is still up')
 })
 
 test('authorize subscribe from config options', async (t) => {

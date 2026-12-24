@@ -7,6 +7,7 @@ import {
   nextPacketWithTimeOut,
   setup,
   subscribe,
+  subscribeMultiple,
   withTimeout,
 } from './helper.js'
 
@@ -927,6 +928,89 @@ test('should not receive a message on negated subscription', async (t) => {
 
   const packet = await nextPacketWithTimeOut(s, 10)
   t.assert.equal(packet, null, 'Packet should not be received')
+})
+
+// [#1182] Keep SUBACK codes in payload order even when installation skips duplicates.
+test('duplicate topic filter in one SUBSCRIBE gets one return code per filter', async (t) => {
+  t.plan(5)
+
+  const s = await createAndConnect(t, { connect: { clientId: 'dup-suback' } })
+
+  s.inStream.write({
+    cmd: 'subscribe',
+    messageId: 42,
+    subscriptions: [
+      { topic: 'a/b', qos: 1 },
+      { topic: 'c/d', qos: 0 },
+      { topic: 'a/b', qos: 2 }
+    ]
+  })
+
+  const suback = await nextPacket(s)
+  t.assert.equal(suback.cmd, 'suback')
+  t.assert.deepEqual(suback.granted, [1, 0, 2], 'one code per filter, in order')
+  t.assert.equal(s.client.subscriptions['a/b'].qos, 2, 'last duplicate entry wins')
+  t.assert.equal(s.client.subscriptions['c/d'].qos, 0)
+  t.assert.deepEqual(Object.keys(s.client.subscriptions).sort(), ['a/b', 'c/d'], 'a/b installed once')
+})
+
+test('refused duplicate filter reports the failure code at every position', async (t) => {
+  t.plan(5)
+
+  const s = await createAndConnect(t, { connect: { clientId: 'dup-suback-denied' } })
+  const authorized = []
+  s.broker.authorizeSubscribe = (client, sub, callback) => {
+    authorized.push(sub.qos)
+    callback(null, sub.qos === 2 ? null : sub)
+  }
+
+  s.inStream.write({
+    cmd: 'subscribe',
+    messageId: 43,
+    subscriptions: [
+      { topic: 'deny/x', qos: 1 },
+      { topic: 'ok/y', qos: 0 },
+      { topic: 'deny/x', qos: 2 }
+    ]
+  })
+
+  const suback = await nextPacket(s)
+  t.assert.deepEqual(authorized, [2, 0], 'only the last QoS of each filter reaches authorization')
+  t.assert.equal(suback.cmd, 'suback')
+  t.assert.deepEqual(suback.granted, [128, 0, 128], 'refused at both positions of deny/x')
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['ok/y'], 'only the granted filter is installed')
+  t.assert.equal(s.broker.clients['dup-suback-denied'].subscriptions['deny/x'], undefined)
+})
+
+test('three occurrences of a filter cap each grant at the requested QoS', async (t) => {
+  const s = await createAndConnect(t)
+  await subscribeMultiple(t, s, [
+    { topic: 'same', qos: 0 },
+    { topic: 'same', qos: 2 },
+    { topic: 'same', qos: 1 }
+  ], [0, 1, 1])
+  t.assert.equal(s.client.subscriptions.same.qos, 1)
+})
+
+test('descending duplicate filter reports the installed code at both positions', async (t) => {
+  t.plan(4)
+
+  const s = await createAndConnect(t, { connect: { clientId: 'dup-suback-desc' } })
+
+  s.inStream.write({
+    cmd: 'subscribe',
+    messageId: 44,
+    subscriptions: [
+      { topic: 'same', qos: 2 },
+      { topic: 'same', qos: 1 }
+    ]
+  })
+
+  const suback = await nextPacket(s)
+  t.assert.equal(suback.cmd, 'suback')
+  t.assert.deepEqual(suback.granted, [1, 1], 'both positions report the installed qos')
+  t.assert.equal(s.client.subscriptions.same.qos, 1, 'last duplicate entry wins')
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['same'], 'installed once')
 })
 
 test('programmatically add custom subscribe', async (t) => {

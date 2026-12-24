@@ -252,11 +252,23 @@ test('maxSubscriptions: a failed persistence write is a client error', async (t)
   t.assert.equal(err.message, 'store down')
 })
 
+test('maxSubscriptions: a repeated filter over the cap is refused at every position', async (t) => {
+  const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
+  await subscribeMultiple(t, s, [
+    { topic: 'a', qos: 0 },
+    { topic: 'b', qos: 0 },
+    { topic: 'b', qos: 1 }
+  ], [0, 128, 128])
+  t.assert.deepEqual(Object.keys(s.client.subscriptions), ['a'])
+})
+
 test('maxSubscriptions: a filter repeated in one packet counts once', async (t) => {
   const s = await createAndConnect(t, { broker: { maxSubscriptions: 1 } })
   const same = Array.from({ length: 6 }, () => ({ topic: 'same', qos: 0 }))
 
-  await subscribeMultiple(t, s, same, [0])
+  // one slot used, so every position is granted; one return code per filter [#1182]
+  await subscribeMultiple(t, s, same, [0, 0, 0, 0, 0, 0])
+  t.assert.equal(Object.keys(s.client.subscriptions).length, 1, 'installed once')
 })
 
 // Session restore is not capped, and restored filters count toward the cap.
