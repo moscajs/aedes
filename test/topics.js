@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { once } from 'node:events'
 import {
@@ -714,6 +715,26 @@ test('retained messages sent on subscribe do not read the other subscriptions', 
   }
   t.assert.equal(scans.count, 0)
 })
+
+for (const [lowest, comparesFilters] of [[1, false], [0, true]]) {
+  test(`retained messages are ${comparesFilters ? '' : 'not '}compared with each filter when the lowest granted QoS is ${lowest}`, async (t) => {
+    const s = await createAndConnect(t)
+    // a fixed stream, so that the store does no matching of its own
+    t.mock.method(s.broker.persistence, 'createRetainedStreamCombi', () =>
+      Readable.from([{ cmd: 'publish', topic: 'a/b', payload: Buffer.from('x'), qos: 1, retain: true }]))
+    const others = Array.from({ length: 20 }, (_, i) => ({ topic: `other/${i}`, qos: lowest }))
+
+    // topicMatches splits the topic for each filter it compares
+    const split = t.mock.method(String.prototype, 'split')
+    await subscribeMultiple(t, s, [...others, { topic: 'a/+', qos: 1 }], [...others.map(() => lowest), 1])
+    const packet = await nextPacketWithTimeOut(s, 1000)
+    const comparisons = split.mock.calls.filter(call => String(call.this) === 'a/b').length
+    split.mock.restore()
+
+    t.assert.equal(packet.qos, 1)
+    t.assert.equal(comparisons, comparesFilters ? others.length + 1 : 0)
+  })
+}
 
 test('grantedQoS keeps the answer for one message only', (t) => {
   const packet = { brokerId: 'A', brokerCounter: 1, topic: 'a', qos: 2 }
