@@ -177,12 +177,16 @@ For MQTT 5.0, when the disconnect was initiated by the broker, `client.disconnec
 
 Emitted when an error occurs.
 
+A malformed packet closes the connection. A connected MQTT 5.0 client gets a `DISCONNECT` with reason code `0x81` (Malformed Packet) first.
+
 ## Event: connectionError
 
 - `client` [`<Client>`](./Client.md)
 - `error` `<Error>`
 
 Emitted when an error occurs. Unlike `clientError` it raises only when `client` is uninitialized.
+
+A `CONNECT` with a protocol version above 5 is answered with a `CONNACK` with reason code `0x84` (Unsupported Protocol Version).
 
 ## Event: keepaliveTimeout
 
