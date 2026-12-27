@@ -646,7 +646,7 @@ class DoEnqueues {
       that.complete = null
       that.topic = null
 
-      broker.persistence.outgoingEnqueueCombi(onePerClient(subs), packet)
+      enqueueByQoS(broker, onePerClient(subs), packet)
         .then(() => complete(null), complete)
     }
   }
@@ -654,11 +654,34 @@ class DoEnqueues {
 
 // a client gets one delivery however many of its filters match, so it needs one stored copy
 function onePerClient (subs) {
-  const seen = new Set()
-  return subs.filter(({ clientId }) => {
-    if (seen.has(clientId)) return false
-    seen.add(clientId)
-    return true
+  const byClient = new Map()
+  for (const sub of subs) {
+    const current = byClient.get(sub.clientId)
+    if (!current || sub.qos > current.qos) byClient.set(sub.clientId, sub)
+  }
+  return [...byClient.values()]
+}
+
+function enqueueByQoS (broker, subs, packet) {
+  const { persistence } = broker
+  if (packet.qos !== 2 || !subs.some(sub => sub.qos === 1)) {
+    return persistence.outgoingEnqueueCombi(subs, packet)
+  }
+
+  const downgraded = new Packet(packet)
+  downgraded.qos = 1
+  const low = subs.filter(sub => sub.qos === 1)
+  if (low.length === subs.length) return persistence.outgoingEnqueueCombi(low, downgraded)
+
+  // Redis keys the shared packet body and reference count by broker id and counter.
+  // Only a split batch needs two identities. Keep the original for live deduplication.
+  downgraded.brokerCounter = ++broker.counter
+  const high = subs.filter(sub => sub.qos !== 1)
+  return Promise.all([
+    persistence.outgoingEnqueueCombi(low, downgraded),
+    persistence.outgoingEnqueueCombi(high, packet)
+  ]).then(() => {
+    packet.qos1Counter = downgraded.brokerCounter
   })
 }
 
