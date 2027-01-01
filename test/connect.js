@@ -1468,6 +1468,72 @@ test('a stale clean close keeps the QoS 2 dedup state of the newer persistent sa
   t.assert.equal(stored.messageId, 7, "B's dedup entry survives A's clean close")
 })
 
+// Holds the next broker.unsubscribe callback so a closing client stays in
+// clients[id] until released, opening the overlapping-takeover window.
+function holdNextUnsubscribe (broker) {
+  const unsubscribe = broker.unsubscribe
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  broker.unsubscribe = (topic, func, done) =>
+    unsubscribe.call(broker, topic, func, (...args) => gate.then(() => done(...args)))
+  return () => {
+    broker.unsubscribe = unsubscribe
+    release()
+  }
+}
+
+test('a takeover that closes before the old client finishes is not registered', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'race-closed' } })
+  await subscribe(t, a, 'foo', 0)
+
+  const release = holdNextUnsubscribe(broker)
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'race-closed' } })
+  await new Promise(resolve => b.client.close(resolve))
+
+  const aDisconnected = once(broker, 'clientDisconnect')
+  release()
+  await aDisconnected
+  await delay(10)
+
+  t.assert.equal(broker.clients['race-closed'], undefined, 'closed pending client not registered')
+  t.assert.equal(b.client.closed, true)
+  t.assert.equal(broker.connectedClients, 0)
+})
+
+// [MQTT-3.1.4-2] Two connections racing to take over an id while the old
+// client is still closing both used to stay open, one outside clients[id].
+test('a takeover racing another takeover leaves one registered connection', async (t) => {
+  const broker = await Aedes.createBroker()
+  t.after(() => broker.close())
+
+  const a = setup(broker)
+  await connect(a, { connect: { clientId: 'race' } })
+  await subscribe(t, a, 'foo', 0)
+
+  const release = holdNextUnsubscribe(broker)
+  const b = setup(broker)
+  await connect(b, { connect: { clientId: 'race' } })
+  const c = setup(broker)
+  await connect(c, { connect: { clientId: 'race' } })
+  t.assert.equal(broker.clients.race, c.client, 'C registered while A was still closing')
+
+  const bRegistered = once(broker, 'client')
+  release()
+  await bRegistered
+  await delay(10)
+
+  t.assert.equal(broker.clients.race, b.client, 'B replaced C')
+  t.assert.equal(c.client.closed, true, 'C was closed')
+  t.assert.equal(b.client.closed, false, 'B stays open')
+  t.assert.equal(broker.connectedClients, 1)
+  t.assert.equal(Object.keys(broker.clients).length, 1)
+})
+
 // websocket based connections
 test('websocket clients have access to the request object', async (t) => {
   t.plan(3)
