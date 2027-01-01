@@ -306,6 +306,39 @@ test('MQTT 5.0 session takeover sends DISCONNECT 0x8E to the old connection', as
   t.assert.equal(packet.reasonCode, 0x8E, 'old connection told session taken over')
 })
 
+test('MQTT 5.0 a takeover racing another preserves the session of the client id', async (t) => {
+  const { broker, connect } = await createServerAndConnect(t)
+
+  const a = connect({ clientId: 'race-session', clean: false, reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 } })
+  await once(a, 'connect')
+  await a.subscribeAsync('keep/a')
+
+  // Hold A's close after B's takeover started it, so C can register first.
+  const unsubscribe = broker.unsubscribe
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  broker.unsubscribe = (topic, func, done) =>
+    unsubscribe.call(broker, topic, func, (...args) => gate.then(() => done(...args)))
+
+  const b = connect({ clientId: 'race-session', clean: false, reconnectPeriod: 0, properties: { sessionExpiryInterval: 300 } })
+  await once(b, 'connect')
+  const c = connect({ clientId: 'race-session', clean: false, reconnectPeriod: 0, properties: { sessionExpiryInterval: 0 } })
+  await once(c, 'connect')
+  const cClient = broker.clients['race-session']
+  t.assert.equal(cClient.closed, false)
+
+  const bRegistered = once(broker, 'client')
+  broker.unsubscribe = unsubscribe
+  release()
+  const [bClient] = await bRegistered
+  await delay(20)
+
+  t.assert.equal(broker.clients['race-session'], bClient, 'B registered')
+  t.assert.equal(cClient.closed, true, 'C closed')
+  const subs = await broker.persistence.subscriptionsByClient({ id: 'race-session' })
+  t.assert.deepEqual(subs?.map(s => s.topic), ['keep/a'], "C's close kept the session")
+})
+
 test('MQTT 5.0 a stale close does not evict or wipe the session of a newer same-id client', async (t) => {
   const { broker, connect } = await createServerAndConnect(t)
 

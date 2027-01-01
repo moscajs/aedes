@@ -145,9 +145,10 @@ export class Aedes extends EventEmitter {
     // cleared if it reconnects before the will is published.
     this.delayedWills = new Map()
     // MQTT 5.0: clientIds whose session is mid-takeover (a new connection is
-    // replacing an existing one). While an id is in flight, the *old* client's
-    // close must not expire or wipe the session the new connection is resuming.
-    this._takingOver = new Set()
+    // replacing an existing one), ref-counted for overlapping takeovers of the
+    // same id. While an id is in flight, the *old* client's close must not
+    // expire or wipe the session the new connection is resuming.
+    this._takingOver = new Map()
     this.closed = true
   }
 
@@ -349,7 +350,7 @@ export class Aedes extends EventEmitter {
       // over; tell the old v5 connection with reason code 0x8E (Session taken
       // over) before closing it. Mark the id as in-flight so the old client's
       // close doesn't expire/wipe the session this connection is resuming.
-      this._takingOver.add(client.id)
+      this._beginTakeover(client)
       this.clients[client.id].disconnect({ reasonCode: ReasonCodes.SESSION_TAKEN_OVER }, function closeClient () {
         that._finishRegisterClient(client)
       })
@@ -358,10 +359,39 @@ export class Aedes extends EventEmitter {
     }
   }
 
+  _beginTakeover (client) {
+    client._takeoverPending = true
+    this._takingOver.set(client.id, (this._takingOver.get(client.id) || 0) + 1)
+  }
+
+  _endTakeover (client) {
+    if (!client._takeoverPending) return
+    client._takeoverPending = false
+    const count = this._takingOver.get(client.id)
+    if (count > 1) {
+      this._takingOver.set(client.id, count - 1)
+    } else {
+      this._takingOver.delete(client.id)
+    }
+  }
+
   _finishRegisterClient (client) {
+    if (client.closed) {
+      this._endTakeover(client)
+      return
+    }
+    // another connection with this id was registered while this one waited:
+    // it is taken over too, so only one connection stays registered
+    const other = this.clients[client.id]
+    if (other && other !== client && !other.closed) {
+      other.disconnect({ reasonCode: ReasonCodes.SESSION_TAKEN_OVER }, () => {
+        this._finishRegisterClient(client)
+      })
+      return
+    }
     // Reconnecting before the session expires cancels the pending expiry and
     // any delayed will (the session continues, so the will is not sent).
-    this._takingOver.delete(client.id)
+    this._endTakeover(client)
     this.clearSessionExpiry(client.id)
     this.clearDelayedWill(client.id)
     this.connectedClients++
