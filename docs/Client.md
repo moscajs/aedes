@@ -73,7 +73,7 @@ Client unique identifier, specified by CONNECT packet.
 
 It is available only after `CONNACK (rc=0)`, otherwise it is `null` in cases:
 
-- in [`aedes.preConnect`](./Aedes.md#handler-preconnect-client-callback) stage
+- in [`aedes.preConnect`](./Aedes.md#handler-preconnect-client-packet-callback) stage
 - after `CONNACK (rc!=0)` response
 - `connectionError` raised by aedes
 

@@ -148,7 +148,7 @@ a read-only flag indicates if server is closed or not.
 
 - `client` [`<Client>`](./Client.md)
 
-Emitted when the `client` registers itself to server. The `client` is not ready yet. Its [`connecting`](./Client.md##clientconnecting) state equals to `true`.
+Emitted when the `client` registers itself to server. The `client` is not ready yet. Its [`connecting`](./Client.md#clientconnecting) state equals to `true`.
 
 Server publishes a SYS topic `$SYS/<aedes.id>/new/clients` to inform it registers the client into its registration pool. `client.id` is the payload.
 
@@ -158,7 +158,7 @@ Nothing is sent to the client before its CONNACK. A [`client.publish`](./Client.
 
 - `client` [`<Client>`](./Client.md)
 
-Emitted when the `client` has received all its offline messages and be initialized. Packets the client sent right behind its CONNECT run before this event, with `client.connected` still `false`, and the event is not emitted if the client is gone by then. Set up per-client state in [`authenticate`](#handler-authenticate-client-username-password-callback) or the [`client`](#event-client) event, and pair `client`, not `clientReady`, with `clientDisconnect` to count clients. The `client` [`connected`](./Client.md##clientconnected) state equals to `true` and is ready for processing incoming messages.
+Emitted when the `client` has received all its offline messages and be initialized. Packets the client sent right behind its CONNECT run before this event, with `client.connected` still `false`, and the event is not emitted if the client is gone by then. Set up per-client state in [`authenticate`](#handler-authenticate-client-username-password-callback) or the [`client`](#event-client) event, and pair `client`, not `clientReady`, with `clientDisconnect` to count clients. The `client` [`connected`](./Client.md#clientconnected) state equals to `true` and is ready for processing incoming messages.
 
 ## Event: clientDisconnect
 
