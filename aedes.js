@@ -269,17 +269,53 @@ export class Aedes extends EventEmitter {
       const serverId = packet.topic.split('/')[1]
       const clientId = packet.payload.toString()
 
-      if (that.clients[clientId] && serverId !== that.id) {
-        if (that.clients[clientId].closed) {
-          // remove the client from the list if it is already closed
-          that.unregisterClient(that.clients[clientId])
-          done()
-        } else {
-          that.clients[clientId].close(done)
-        }
-      } else {
+      if (serverId === that.id) {
         done()
+        return
       }
+
+      // The client now belongs to another broker: stop this broker's pending
+      // expiry and will timers for it, even when its connection is already gone.
+      that.clearSessionExpiry(clientId)
+      const hadDelayedWill = that.delayedWills.has(clientId)
+      that.clearDelayedWill(clientId)
+
+      const finish = () => {
+        if (!hadDelayedWill) {
+          done()
+          return
+        }
+        // Only remove the copy stored under this broker's id; a newer will may
+        // already be stored by the peer that owns the client now.
+        that.persistence.getWill({ id: clientId }).then(will => {
+          if (will?.brokerId === that.id) {
+            return that.persistence.delWill({ id: clientId, brokerId: that.id })
+          }
+        }).then(() => done(), err => {
+          that.emit('error', err)
+          done()
+        })
+      }
+
+      const client = that.clients[clientId]
+      if (!client) {
+        finish()
+        return
+      }
+      if (client.closed) {
+        // remove the client from the list if it is already closed
+        that.unregisterClient(client)
+        finish()
+        return
+      }
+
+      // Mark the id as in flight while the old connection closes so its finish
+      // neither arms timers nor wipes the session the peer is resuming.
+      that._takingOver.add(clientId)
+      client.close(function () {
+        that._takingOver.delete(clientId)
+        finish()
+      })
     })
   }
 

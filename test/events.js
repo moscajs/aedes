@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import { createServer } from 'node:net'
 import { once } from 'node:events'
 import mqemitter from 'mqemitter'
+import memory from 'aedes-persistence'
 import {
   brokerPublish,
   connect,
@@ -303,4 +304,140 @@ test('a closing client cleared by another broker is unregistered once', async (t
   await delay(10)
   t.assert.deepEqual(disconnects, [s.client], 'one clientDisconnect, from the cluster path')
   t.assert.equal(broker.connectedClients, 0)
+})
+
+async function createSharedCluster (t) {
+  const persistence = memory()
+  const brokerA = await Aedes.createBroker({ id: 'broker-a', persistence })
+  const brokerB = await Aedes.createBroker({ id: 'broker-b', persistence })
+  t.after(async () => {
+    await Promise.all([brokerClose(brokerA), brokerClose(brokerB)])
+  })
+  return { persistence, brokerA, brokerB }
+}
+
+async function announceOnPeer (broker, clientId, peerId = 'broker-b') {
+  await brokerPublish({ broker }, {
+    topic: `$SYS/${peerId}/new/clients`,
+    payload: Buffer.from(clientId)
+  })
+}
+
+async function serverSubscribe (connection, topic, qos = 1) {
+  await new Promise((resolve, reject) => {
+    connection.client.subscribe({
+      subscriptions: [{ topic, qos }]
+    }, err => err ? reject(err) : resolve())
+  })
+}
+
+test('cluster peer reconnect cancels the session expiry timer of the old broker', async (t) => {
+  const { persistence, brokerA, brokerB } = await createSharedCluster(t)
+  const clientId = 'cluster-resume'
+
+  const a = setup(brokerA)
+  await connect(a, {
+    connect: {
+      protocolVersion: 5,
+      clean: false,
+      clientId,
+      properties: { sessionExpiryInterval: 1 }
+    }
+  })
+  await serverSubscribe(a, 'cluster/topic', 1)
+  a.conn.destroy()
+  while (!brokerA.expiringSessions.has(clientId)) await delay(5)
+
+  const b = setup(brokerB)
+  const connack = await connect(b, {
+    connect: {
+      protocolVersion: 5,
+      clean: false,
+      clientId,
+      properties: { sessionExpiryInterval: 100 }
+    }
+  })
+  t.assert.equal(connack.sessionPresent, true, 'session restored on the peer')
+
+  const expired = new Promise(resolve => brokerA.once('sessionExpired', () => resolve('expired')))
+  await announceOnPeer(brokerA, clientId)
+  t.assert.equal(brokerA.expiringSessions.has(clientId), false, 'peer connection clears the old timer')
+
+  const result = await Promise.race([expired, delay(1300, 'kept')])
+  t.assert.equal(result, 'kept', 'the resumed session is not expired by the old broker')
+  const subs = await persistence.subscriptionsByClient({ id: clientId })
+  t.assert.deepEqual(subs.map(s => s.topic), ['cluster/topic'], 'the resumed subscription survives')
+})
+
+test('cluster live takeover does not arm a session expiry on the old broker', async (t) => {
+  const { persistence, brokerA, brokerB } = await createSharedCluster(t)
+  const clientId = 'cluster-takeover'
+
+  const a = setup(brokerA)
+  await connect(a, {
+    connect: {
+      protocolVersion: 5,
+      clean: false,
+      clientId,
+      properties: { sessionExpiryInterval: 1 }
+    }
+  })
+  await serverSubscribe(a, 'cluster/live', 1)
+
+  const b = setup(brokerB)
+  const connack = await connect(b, {
+    connect: {
+      protocolVersion: 5,
+      clean: false,
+      clientId,
+      properties: { sessionExpiryInterval: 100 }
+    }
+  })
+  t.assert.equal(connack.sessionPresent, true, 'session restored on the peer')
+
+  const disconnected = once(brokerA, 'clientDisconnect')
+  const expired = new Promise(resolve => brokerA.once('sessionExpired', () => resolve('expired')))
+  await announceOnPeer(brokerA, clientId)
+  await disconnected
+  t.assert.equal(brokerA.expiringSessions.has(clientId), false, 'no expiry timer for a taken-over connection')
+
+  const result = await Promise.race([expired, delay(1300, 'kept')])
+  t.assert.equal(result, 'kept', 'the session taken over by the peer is not expired')
+  const subs = await persistence.subscriptionsByClient({ id: clientId })
+  t.assert.deepEqual(subs.map(s => s.topic), ['cluster/live'], 'the resumed subscription survives')
+})
+
+test('cluster peer reconnect cancels a delayed will and removes its stored copy', async (t) => {
+  const broker = await Aedes.createBroker({ id: 'broker-a' })
+  t.after(() => brokerClose(broker))
+  const clientId = 'cluster-will'
+
+  const a = setup(broker)
+  await connect(a, {
+    connect: {
+      protocolVersion: 5,
+      clean: false,
+      clientId,
+      properties: { sessionExpiryInterval: 60 },
+      will: {
+        topic: 'cluster/will',
+        payload: Buffer.from('gone'),
+        qos: 0,
+        properties: { willDelayInterval: 1 }
+      }
+    }
+  })
+  a.conn.destroy()
+  while (!broker.delayedWills.has(clientId)) await delay(5)
+
+  const published = new Promise(resolve => broker.on('publish', (packet) => {
+    if (packet.topic === 'cluster/will') resolve('published')
+  }))
+  await announceOnPeer(broker, clientId, 'other-broker')
+  t.assert.equal(broker.delayedWills.has(clientId), false, 'peer connection cancels the delayed will timer')
+  const will = await broker.persistence.getWill({ id: clientId })
+  t.assert.equal(will, undefined, 'the cancelled will is removed from persistence')
+
+  const result = await Promise.race([published, delay(1300, 'cancelled')])
+  t.assert.equal(result, 'cancelled', 'the delayed will is not published after the peer reconnect')
 })
